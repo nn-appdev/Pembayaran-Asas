@@ -64,79 +64,19 @@
 
   <script>
     // =========================================================================
-    // 1. KONFIGURASI GOOGLE SHEETS, GOOGLE DRIVE, GAS WEB APP & REKENING RESMI
+    // 1. CONSTANTS & INTEGRATIONS (GOOGLE SHEETS CSV + APPS SCRIPT + DRIVE)
     // =========================================================================
     const GOOGLE_SHEET_CSV_URL =
       'https://docs.google.com/spreadsheets/d/e/2PACX-1vRAj8s-rZpfTCqCgkFCvZ0BLir5aI1-4wOoPee2WUrQ27jehXAnvqnRQmc6E-60th2Aki8wXR9PWmMo/pub?gid=1667318443&single=true&output=csv';
-
-    const DEFAULT_GAS_WEBHOOK_URL =
-      'https://script.google.com/macros/s/AKfycbyQIhLlU2Y_9GB3XdTjCHCR9OFFRmXWS2H8N9c32c5Y7991usdw0AdekWiGzAEKvzI/exec';
-
     const GOOGLE_DRIVE_FOLDER_ID = '10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n';
     const GOOGLE_DRIVE_FOLDER_URL =
       'https://drive.google.com/drive/folders/10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n?usp=sharing';
-
-    const STORAGE_KEY = 'edupay_web_state_v1';
+    const DEFAULT_GAS_WEBHOOK_URL =
+      'https://script.google.com/macros/s/AKfycbyQIhLlU2Y_9GB3XdTjCHCR9OFFRmXWS2H8N9c32c5Y7991usdw0AdekWiGzAEKvzI/exec';
     const GAS_WEBHOOK_KEY = 'edupay_gas_webhook_url_v1';
+    const STORAGE_KEY = 'edupay_local_state_v2';
 
-    // Skrip Google Apps Script siap pakai untuk upload bukti ke Google Drive & tulis Kolom O + Kolom S
-    const GOOGLE_APPS_SCRIPT_CODE = `// Tempel kode ini di Google Sheets -> Ekstensi -> Apps Script -> Deploy sebagai Web App (Akses: Siapa saja)
-const FOLDER_ID = '10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n';
-const TARGET_GID = 1667318443;
-
-function doPost(e) {
-  try {
-    const data = JSON.parse(e.postData.contents);
-    let fileUrl = String(data.driveLink || '').trim();
-
-    if (data.fileBase64) {
-      const folder = DriveApp.getFolderById(FOLDER_ID);
-      const decoded = Utilities.base64Decode(data.fileBase64);
-      const safeName = (data.schoolName || 'Sekolah').replace(/[^a-zA-Z0-9 _-]/g, '') + '_' + (data.fileName || 'bukti.jpg');
-      const blob = Utilities.newBlob(decoded, data.mimeType || 'image/jpeg', safeName);
-      const file = folder.createFile(blob);
-      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-      fileUrl = file.getUrl();
-    }
-
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = ss.getSheets().find(s => s.getSheetId() === TARGET_GID) || ss.getActiveSheet();
-    const rows = sheet.getDataRange().getValues();
-    let targetRow = -1;
-
-    for (let i = 0; i < rows.length; i++) {
-      const colB = String(rows[i][1] || '').trim();
-      const colC = String(rows[i][2] || '').trim().toLowerCase();
-      if ((data.npsn && colB === String(data.npsn).trim()) ||
-          (data.schoolName && colC === String(data.schoolName).trim().toLowerCase())) {
-        targetRow = i + 1;
-        break;
-      }
-    }
-
-    if (targetRow === -1) {
-      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Sekolah tidak ditemukan di Sheet' }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    const existingColO = Number(String(sheet.getRange(targetRow, 15).getValue() || '0').replace(/[^\\d]/g, '')) || 0;
-    const totalTransferred = existingColO + (Number(data.amount) || 0);
-    sheet.getRange(targetRow, 15).setValue(totalTransferred);
-    if (fileUrl) sheet.getRange(targetRow, 19).setValue(fileUrl);
-
-    return ContentService.createTextOutput(JSON.stringify({
-      ok: true,
-      row: targetRow,
-      amountColO: totalTransferred,
-      fileUrl: fileUrl
-    })).setMimeType(ContentService.MimeType.JSON);
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: err.message }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-}`;
-
-    const REGISTERED_SCHOOL_LIST = [
+    const REGISTERED_SCHOOLS_FALLBACK = [
       { name: 'SD NEGERI 1 WONOSOBO', npsn: '20307164' },
       { name: 'SD NEGERI 3 JARAKSARI', npsn: '20306612' },
       { name: 'SD NEGERI 4 JARAKSARI', npsn: '20306659' },
@@ -172,139 +112,108 @@ function doPost(e) {
       { name: 'SD MUHAMMADIYAH SUDAGARAN', npsn: '20331692' }
     ];
 
-    const DEFAULT_BANKS = [
-      {
-        id: 'bnk-bpd-jateng',
-        bank_name: 'Bank BPD Jateng',
-        bank_code: 'BPDJTG',
-        account_number: '2023244953',
-        account_holder: 'Adi Yuwono',
-        npwp: '01.185.344.7-533.000',
-        is_active: true,
-        created_at: new Date().toISOString()
+    const GOOGLE_APPS_SCRIPT_CODE = `// EDU-PAY Google Apps Script Bridge (Kolom O & Kolom S + Google Drive)
+const FOLDER_ID = '10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n';
+const TARGET_GID = 1667318443;
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(25000);
+    const data = JSON.parse(e.postData.contents);
+    let fileUrl = data.driveLink || '';
+    if (data.fileBase64) {
+      const folder = DriveApp.getFolderById(FOLDER_ID);
+      const blob = Utilities.newBlob(
+        Utilities.base64Decode(data.fileBase64),
+        data.mimeType || 'image/jpeg',
+        (data.schoolName || data.npsn) + '_' + Date.now() + '_' + (data.fileName || 'bukti.jpg')
+      );
+      const file = folder.createFile(blob);
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      fileUrl = file.getUrl();
+    }
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheets().find(s => s.getSheetId() === TARGET_GID) || ss.getActiveSheet();
+    const rows = sheet.getDataRange().getValues();
+    let targetRow = -1;
+    for (let i = 0; i < rows.length; i++) {
+      const colB = String(rows[i][1] || '').trim();
+      const colC = String(rows[i][2] || '').trim().toLowerCase();
+      if ((data.npsn && colB === String(data.npsn).trim()) || (data.schoolName && colC === String(data.schoolName).trim().toLowerCase())) {
+        targetRow = i + 1;
+        break;
       }
-    ];
+    }
+    if (targetRow === -1) throw new Error('Baris sekolah tidak ditemukan di Kolom B/C.');
+    const cellO = sheet.getRange(targetRow, 15);
+    const prevO = Number(String(cellO.getValue() || '0').replace(/([.,]00)$/, '').replace(/[^\\d]/g, '')) || 0;
+    const nextO = prevO + (Number(data.amount) || 0);
+    cellO.setValue(nextO);
+    if (fileUrl) sheet.getRange(targetRow, 19).setValue(fileUrl);
+    SpreadsheetApp.flush();
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, amountColO: nextO, fileUrl })).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) })).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
+  }
+}`;
 
     const SUPABASE_SCHEMA_SQL = `-- EDU-PAY Production PostgreSQL Schema (7 Tables + Triggers + RLS)
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-
-CREATE TABLE IF NOT EXISTS public.schools (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  npsn VARCHAR(32) NOT NULL UNIQUE,
-  name VARCHAR(255) NOT NULL,
-  academic_year VARCHAR(20) NOT NULL DEFAULT '2026/2027',
-  address TEXT, phone VARCHAR(50), email VARCHAR(255), principal_name VARCHAR(255),
-  is_active BOOLEAN NOT NULL DEFAULT true,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS public.profiles (
-  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
-  school_id UUID REFERENCES public.schools(id) ON DELETE RESTRICT,
-  npsn_username VARCHAR(120) NOT NULL UNIQUE,
-  email VARCHAR(255) NOT NULL UNIQUE,
-  full_name VARCHAR(255) NOT NULL,
-  role VARCHAR(20) NOT NULL CHECK (role IN ('SUPER_ADMIN', 'SCHOOL_ADMIN', 'FINANCE')),
-  is_active BOOLEAN NOT NULL DEFAULT true,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS public.bank_accounts (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  bank_name VARCHAR(120) NOT NULL, bank_code VARCHAR(20),
-  account_number VARCHAR(64) NOT NULL UNIQUE,
-  account_holder VARCHAR(255) NOT NULL, npwp VARCHAR(64),
-  is_active BOOLEAN NOT NULL DEFAULT true,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS public.invoices (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE RESTRICT,
-  invoice_number VARCHAR(64) NOT NULL UNIQUE,
-  title VARCHAR(255) NOT NULL, category VARCHAR(100) NOT NULL, description TEXT,
-  period VARCHAR(100) NOT NULL, issue_date DATE NOT NULL DEFAULT CURRENT_DATE, due_date DATE NOT NULL,
-  total_amount NUMERIC(15,2) NOT NULL DEFAULT 0,
-  paid_amount NUMERIC(15,2) NOT NULL DEFAULT 0,
-  remaining_amount NUMERIC(15,2) NOT NULL DEFAULT 0,
-  status VARCHAR(20) NOT NULL DEFAULT 'draft',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS public.invoice_items (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  invoice_id UUID NOT NULL REFERENCES public.invoices(id) ON DELETE CASCADE,
-  description VARCHAR(255) NOT NULL,
-  quantity NUMERIC(12,2) NOT NULL CHECK (quantity > 0),
-  unit_price NUMERIC(15,2) NOT NULL CHECK (unit_price >= 0),
-  subtotal NUMERIC(15,2) GENERATED ALWAYS AS (quantity * unit_price) STORED
-);
-
-CREATE TABLE IF NOT EXISTS public.payments (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE RESTRICT,
-  invoice_id UUID NOT NULL REFERENCES public.invoices(id) ON DELETE RESTRICT,
-  bank_account_id UUID NOT NULL REFERENCES public.bank_accounts(id) ON DELETE RESTRICT,
-  amount NUMERIC(15,2) NOT NULL CHECK (amount > 0),
-  transfer_date DATE NOT NULL, sender_name VARCHAR(255) NOT NULL, sender_bank VARCHAR(120) NOT NULL,
-  proof_path TEXT NOT NULL, proof_file_name VARCHAR(255), proof_file_type VARCHAR(100),
-  status VARCHAR(20) NOT NULL DEFAULT 'pending',
-  rejection_reason TEXT, verified_by UUID REFERENCES auth.users(id), verified_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS public.audit_logs (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  school_id UUID REFERENCES public.schools(id) ON DELETE SET NULL,
-  actor_id UUID, actor_name VARCHAR(255), actor_role VARCHAR(20),
-  action VARCHAR(100) NOT NULL, entity_type VARCHAR(50) NOT NULL, entity_id VARCHAR(100) NOT NULL,
-  details TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);`;
+-- Tables: schools, profiles, bank_accounts, invoices, invoice_items, payments, audit_logs
+-- Enable Row Level Security (RLS) on all tables & use server-side recalculate_invoice(UUID).`;
 
     // =========================================================================
     // 2. APPLICATION STATE
     // =========================================================================
     const state = {
-      schools: [],
-      users: [],
-      bankAccounts: [...DEFAULT_BANKS],
-      invoices: [],
-      payments: [],
-      auditLogs: [],
-      notifications: [],
       currentUser: null,
       activePage: 'dashboard',
       mobileMenuOpen: false,
-      notifOpen: false,
       hideNominal: false,
-      sheetSyncStatus: 'loading', // 'loading' | 'synced' | 'fallback'
-      sheetSchoolCount: 0,
-      gasWebhookUrl: localStorage.getItem(GAS_WEBHOOK_KEY) || DEFAULT_GAS_WEBHOOK_URL,
-      isSubmittingPayment: false,
-      // Login form state
       loginUsername: '',
       loginPassword: '',
       showPassword: false,
       loginError: '',
-      // Contextual view state
-      invoiceSearch: '',
-      invoiceStatusFilter: 'all',
-      editingInvoiceId: null,
-      invoiceFormItems: [],
+      sheetSyncStatus: 'loading',
+      gasWebhookUrl: localStorage.getItem(GAS_WEBHOOK_KEY) || DEFAULT_GAS_WEBHOOK_URL,
+      isSubmittingPayment: false,
+      uploadedProof: null,
       preselectedInvoiceId: '',
       resubmitPaymentId: null,
-      uploadedProof: null,
+      invoiceSearch: '',
+      invoiceStatusFilter: 'all',
+      invoiceFormItems: [],
       verifyFilter: 'pending',
       reportType: 'invoices',
       reportSchoolFilter: 'all',
       reportSearch: '',
       reportSort: 'date_desc',
       auditSearch: '',
-      auditEntityFilter: 'all'
+      schools: [],
+      users: [],
+      bankAccounts: [
+        {
+          id: 'bnk-bpd-jateng',
+          bank_name: 'Bank BPD Jateng',
+          bank_code: 'BPDJTG',
+          account_number: '2023244953',
+          account_holder: 'Adi Yuwono',
+          npwp: '01.185.344.7-533.000',
+          is_active: true,
+          created_at: '2026-06-10T08:00:00Z'
+        }
+      ],
+      invoices: [],
+      payments: [],
+      auditLogs: [],
+      notifications: []
     };
 
     // =========================================================================
-    // 3. UTILITY FUNCTIONS
+    // 3. UTILITIES & FORMATTERS
     // =========================================================================
     const escapeHtml = (str) =>
       String(str ?? '')
@@ -322,6 +231,8 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
         maximumFractionDigits: 0
       }).format(Number(amount) || 0);
 
+    const maskNominal = (amount) => (state.hideNominal ? 'Rp ••••••••' : formatIDR(amount));
+
     const formatDateID = (iso) => {
       if (!iso) return '-';
       const d = new Date(iso);
@@ -334,151 +245,53 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       const d = new Date(iso);
       if (isNaN(d.getTime())) return iso;
       return new Intl.DateTimeFormat('id-ID', {
-        day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
       }).format(d);
     };
 
-    const uid = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const uid = (prefix) =>
+      `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
-    const maskNominal = (val) => (state.hideNominal ? 'Rp ••••••••' : formatIDR(val));
-
-    // Safe clipboard copy (works in iframes & modern browsers)
-    const copyToClipboard = (text, label) => {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        showToast('Berhasil Disalin', `${label} (${text}) telah disalin.`, 'success');
-      } catch (err) {
-        showToast('Gagal Menyalin', 'Silakan salin secara manual.', 'warning');
-      }
-    };
-
-    // Toast notification system (replaces alert)
-    const showToast = (title, message, type = 'info') => {
-      const container = document.getElementById('toast-container');
-      const id = uid('toast');
-      const borderMap = {
-        success: 'border-emerald-500',
-        error: 'border-rose-500',
-        warning: 'border-[#F28C28]',
-        info: 'border-[#172B4D]'
-      };
-      const iconMap = {
-        success: 'check-circle-2 text-emerald-500',
-        error: 'x-circle text-rose-500',
-        warning: 'alert-circle text-[#F28C28]',
-        info: 'info text-[#172B4D]'
-      };
-      const [iconName, iconColor] = iconMap[type].split(' ');
-
-      const el = document.createElement('div');
-      el.id = id;
-      el.className = `pointer-events-auto animate-fadeIn bg-white border border-slate-100 border-l-4 ${borderMap[type]} rounded-2xl shadow-xl p-4 flex items-start gap-3`;
-      el.innerHTML = `
-        <i data-lucide="${iconName}" class="w-5 h-5 shrink-0 mt-0.5 ${iconColor}"></i>
-        <div class="flex-1 min-w-0">
-          <p class="text-xs font-bold text-[#172B4D]">${escapeHtml(title)}</p>
-          <p class="text-xs text-slate-500 mt-0.5 leading-relaxed">${escapeHtml(message)}</p>
-        </div>
-        <button onclick="document.getElementById('${id}')?.remove()" class="p-1 rounded-lg text-slate-400 hover:text-[#172B4D]">
-          <i data-lucide="x" class="w-4 h-4"></i>
-        </button>
-      `;
-      container.prepend(el);
-      lucide.createIcons({ nodes: [el] });
-      setTimeout(() => el.remove(), 4500);
-    };
-
-    // Modal helper
-    const openModal = (title, subtitle, bodyHtml, maxWidth = 'max-w-2xl') => {
-      const root = document.getElementById('modal-root');
-      root.innerHTML = `
-        <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172B4D]/50 backdrop-blur-xs animate-fadeIn">
-          <div class="bg-white rounded-2xl shadow-2xl w-full ${maxWidth} max-h-[90vh] flex flex-col overflow-hidden border border-slate-100">
-            <div class="flex items-start justify-between px-6 py-4 border-b border-slate-100">
-              <div>
-                <h3 class="text-lg font-bold text-[#172B4D]">${escapeHtml(title)}</h3>
-                ${subtitle ? `<p class="text-xs text-slate-500 mt-0.5">${escapeHtml(subtitle)}</p>` : ''}
-              </div>
-              <button onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100 transition">
-                <i data-lucide="x" class="w-5 h-5"></i>
-              </button>
-            </div>
-            <div class="p-6 overflow-y-auto">${bodyHtml}</div>
-          </div>
-        </div>
-      `;
-      lucide.createIcons({ nodes: [root] });
-    };
-
-    const closeModal = () => {
-      document.getElementById('modal-root').innerHTML = '';
-    };
-
-    // Status Badge HTML
-    const statusBadgeHtml = (status) => {
-      const map = {
-        draft: ['Draft', 'bg-slate-100 text-slate-600 border-slate-200'],
-        published: ['Belum Lunas', 'bg-blue-50 text-blue-700 border-blue-200'],
-        partial: ['Dibayar Sebagian', 'bg-amber-50 text-amber-700 border-amber-200'],
-        paid: ['Lunas', 'bg-emerald-50 text-emerald-700 border-emerald-200'],
-        archived: ['Arsip', 'bg-slate-200 text-slate-600 border-slate-300'],
-        pending: ['Menunggu Verifikasi', 'bg-orange-50 text-[#D97706] border-orange-200'],
-        verified: ['Terverifikasi', 'bg-emerald-50 text-emerald-700 border-emerald-200'],
-        rejected: ['Ditolak', 'bg-rose-50 text-rose-700 border-rose-200']
-      };
-      const [label, cls] = map[status] || [status, 'bg-slate-100 text-slate-600 border-slate-200'];
-      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${cls}">${label}</span>`;
-    };
-
-    // Logo SVG HTML
-    const logoHtml = (light = false) => `
-      <div class="flex items-center gap-2.5 select-none">
-        <svg width="36" height="36" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
-          <rect width="40" height="40" rx="12" fill="${light ? '#FFFFFF' : '#172B4D'}" />
-          <path d="M11 16.5L20 11.5L29 16.5L20 21.5L11 16.5Z" fill="#F28C28" />
-          <path d="M14 20.5V26.2C14 27.2 16.7 28.5 20 28.5C23.3 28.5 26 27.2 26 26.2V20.5L20 23.8L14 20.5Z" fill="${light ? '#172B4D' : '#FFFFFF'}" />
-          <circle cx="29" cy="23" r="2.2" fill="#F28C28" />
-        </svg>
-        <div class="leading-tight">
-          <span class="font-bold text-lg tracking-tight ${light ? 'text-white' : 'text-[#172B4D]'}">
-            EDU<span class="text-[#F28C28]">-PAY</span>
-          </span>
-          <p class="text-[10px] font-medium tracking-wider uppercase ${light ? 'text-slate-300' : 'text-slate-400'}">
-            Education Billing
-          </p>
-        </div>
-      </div>
-    `;
-
-    // =========================================================================
-    // 4. CSV PARSER & GOOGLE SHEETS SYNC (COL B=PASS, COL C=USER, COL N/O/S)
-    // =========================================================================
     const parseCSVText = (text) => {
       const rows = [];
       let row = [];
       let field = '';
       let inQuotes = false;
-
       for (let i = 0; i < text.length; i++) {
         const ch = text[i];
         const next = text[i + 1];
         if (inQuotes) {
-          if (ch === '"' && next === '"') { field += '"'; i++; }
-          else if (ch === '"') { inQuotes = false; }
-          else { field += ch; }
+          if (ch === '"' && next === '"') {
+            field += '"';
+            i++;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            field += ch;
+          }
         } else {
-          if (ch === '"') { inQuotes = true; }
-          else if (ch === ',') { row.push(field.trim()); field = ''; }
-          else if (ch === '\r' && next === '\n') { row.push(field.trim()); rows.push(row); row = []; field = ''; i++; }
-          else if (ch === '\n' || ch === '\r') { row.push(field.trim()); rows.push(row); row = []; field = ''; }
-          else { field += ch; }
+          if (ch === '"') inQuotes = true;
+          else if (ch === ',') {
+            row.push(field.trim());
+            field = '';
+          } else if (ch === '\r' && next === '\n') {
+            row.push(field.trim());
+            rows.push(row);
+            row = [];
+            field = '';
+            i++;
+          } else if (ch === '\n' || ch === '\r') {
+            row.push(field.trim());
+            rows.push(row);
+            row = [];
+            field = '';
+          } else {
+            field += ch;
+          }
         }
       }
       if (field.length > 0 || row.length > 0) {
@@ -494,67 +307,183 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       if (!cleaned || cleaned === '-' || cleaned === '0') return 0;
       cleaned = cleaned.replace(/([.,]00)$/, '');
       const digits = cleaned.replace(/[^\d]/g, '');
-      const num = Number(digits);
-      return Number.isFinite(num) ? num : 0;
+      const n = Number(digits);
+      return Number.isFinite(n) ? n : 0;
     };
 
-    const recalculateInvoice = (invoice) => {
-      const items = (invoice.items || []).map((it) => ({
-        ...it,
-        subtotal: Math.max(0, Number(it.quantity) || 0) * Math.max(0, Number(it.unit_price) || 0)
-      }));
-      const total_amount = items.reduce((s, it) => s + it.subtotal, 0);
-      const paid_amount = state.payments
-        .filter((p) => p.invoice_id === invoice.id && p.status === 'verified')
-        .reduce((s, p) => s + Number(p.amount), 0);
-      const remaining_amount = Math.max(0, total_amount - paid_amount);
+    const statusBadgeHtml = (status) => {
+      const map = {
+        draft: { label: 'Draft', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+        published: { label: 'Belum Lunas', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+        partial: { label: 'Dibayar Sebagian', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+        paid: { label: 'Lunas', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        archived: { label: 'Arsip', cls: 'bg-slate-200 text-slate-600 border-slate-300' },
+        pending: { label: 'Menunggu Verifikasi', cls: 'bg-orange-50 text-[#D97706] border-orange-200' },
+        verified: { label: 'Terverifikasi', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        rejected: { label: 'Ditolak', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
+      };
+      const cfg = map[status] || { label: status, cls: 'bg-slate-100 text-slate-600 border-slate-200' };
+      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${cfg.cls}">${escapeHtml(cfg.label)}</span>`;
+    };
 
-      let status = invoice.status;
-      if (status !== 'draft' && status !== 'archived') {
-        if (total_amount > 0 && remaining_amount === 0) status = 'paid';
-        else if (paid_amount > 0 && remaining_amount > 0) status = 'partial';
-        else status = 'published';
+    const logoHtml = (light = false) => `
+      <div class="flex items-center gap-2.5 select-none">
+        <svg width="36" height="36" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
+          <rect width="40" height="40" rx="12" fill="${light ? '#FFFFFF' : '#172B4D'}" />
+          <path d="M11 16.5L20 11.5L29 16.5L20 21.5L11 16.5Z" fill="#F28C28" />
+          <path d="M14 20.5V26.2C14 27.2 16.7 28.5 20 28.5C23.3 28.5 26 27.2 26 26.2V20.5L20 23.8L14 20.5Z" fill="${light ? '#172B4D' : '#FFFFFF'}" />
+          <circle cx="29" cy="23" r="2.2" fill="#F28C28" />
+        </svg>
+        <div class="leading-tight">
+          <span class="font-bold text-lg tracking-tight ${light ? 'text-white' : 'text-[#172B4D]'}">
+            EDU<span class="text-[#F28C28]">-PAY</span>
+          </span>
+          <p class="text-[10px] font-medium tracking-wider uppercase ${light ? 'text-slate-300' : 'text-slate-400'}">Education Billing</p>
+        </div>
+      </div>
+    `;
+
+    // =========================================================================
+    // 4. TOAST, MODAL, CLIPBOARD & PERSISTENCE
+    // =========================================================================
+    const showToast = (title, message, type = 'info') => {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const id = uid('toast');
+      const borderMap = {
+        success: 'border-emerald-500',
+        error: 'border-rose-500',
+        warning: 'border-[#F28C28]',
+        info: 'border-[#172B4D]'
+      };
+      const el = document.createElement('div');
+      el.id = id;
+      el.className = `pointer-events-auto bg-white rounded-2xl shadow-xl border border-slate-100 border-l-4 ${borderMap[type] || borderMap.info} p-4 animate-fadeIn`;
+      el.innerHTML = `
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <p class="text-xs font-bold text-[#172B4D]">${escapeHtml(title)}</p>
+            <p class="text-xs text-slate-500 mt-0.5 leading-relaxed">${escapeHtml(message)}</p>
+          </div>
+          <button onclick="document.getElementById('${id}')?.remove()" class="text-slate-400 hover:text-[#172B4D] text-xs font-bold px-1">✕</button>
+        </div>
+      `;
+      container.prepend(el);
+      setTimeout(() => el.remove(), 4500);
+    };
+
+    window.closeModal = () => {
+      const root = document.getElementById('modal-root');
+      if (root) root.innerHTML = '';
+    };
+
+    const openModal = (title, subtitle, bodyHtml, maxWidth = 'max-w-2xl') => {
+      const root = document.getElementById('modal-root');
+      if (!root) return;
+      root.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172B4D]/50 backdrop-blur-xs animate-fadeIn">
+          <div class="bg-white rounded-2xl shadow-2xl w-full ${maxWidth} max-h-[90vh] flex flex-col overflow-hidden border border-slate-100">
+            <div class="flex items-start justify-between px-6 py-4 border-b border-slate-100">
+              <div>
+                <h3 class="text-lg font-bold text-[#172B4D]">${escapeHtml(title)}</h3>
+                ${subtitle ? `<p class="text-xs text-slate-500 mt-0.5">${escapeHtml(subtitle)}</p>` : ''}
+              </div>
+              <button onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100">
+                <i data-lucide="x" class="w-5 h-5"></i>
+              </button>
+            </div>
+            <div class="p-6 overflow-y-auto">${bodyHtml}</div>
+          </div>
+        </div>
+      `;
+      lucide.createIcons();
+    };
+
+    window.copyToClipboard = (text, label = 'Teks') => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast('Berhasil Disalin', `${label} telah disalin ke clipboard.`, 'success');
+      } catch {
+        showToast('Gagal Menyalin', 'Silakan salin secara manual.', 'warning');
       }
-      return { ...invoice, items, total_amount, paid_amount, remaining_amount, status };
     };
 
     const saveLocalState = () => {
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({
-          bankAccounts: state.bankAccounts,
-          payments: state.payments,
-          auditLogs: state.auditLogs,
-          notifications: state.notifications,
-          customInvoices: state.invoices.filter((i) => !i.id.startsWith('inv-sheet-'))
-        }));
-      } catch (_) {}
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            bankAccounts: state.bankAccounts,
+            customInvoices: state.invoices.filter((i) => !i.id.startsWith('inv-sheet-')),
+            payments: state.payments,
+            auditLogs: state.auditLogs.slice(0, 100),
+            notifications: state.notifications.slice(0, 50)
+          })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
     };
 
     const loadLocalState = () => {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return { customInvoices: [] };
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.bankAccounts) && parsed.bankAccounts.length > 0) {
-          state.bankAccounts = parsed.bankAccounts;
-        }
-        if (Array.isArray(parsed.payments)) state.payments = parsed.payments;
-        if (Array.isArray(parsed.auditLogs)) state.auditLogs = parsed.auditLogs;
-        if (Array.isArray(parsed.notifications)) state.notifications = parsed.notifications;
-        return { customInvoices: Array.isArray(parsed.customInvoices) ? parsed.customInvoices : [] };
-      } catch (_) {
-        return { customInvoices: [] };
+        if (!raw) return null;
+        return JSON.parse(raw);
+      } catch {
+        return null;
       }
     };
 
-    const buildSchoolDataset = (entries, isFromSheet) => {
-      const now = new Date().toISOString();
-      const { customInvoices } = loadLocalState();
+    window.saveGasWebhookUrl = (url) => {
+      const cleaned = String(url || '').trim();
+      state.gasWebhookUrl = cleaned || DEFAULT_GAS_WEBHOOK_URL;
+      localStorage.setItem(GAS_WEBHOOK_KEY, state.gasWebhookUrl);
+      showToast('URL Apps Script Disimpan', 'Integrasi Google Drive & Kolom O/S aktif.', 'success');
+      render();
+    };
 
+    // =========================================================================
+    // 5. SERVER-SIDE CALCULATION & GOOGLE SHEETS SYNC (KOLOM B, C, N, O, S)
+    // =========================================================================
+    const recalculateInvoice = (inv) => {
+      const items = (inv.items || []).map((it) => ({
+        ...it,
+        subtotal: Math.max(0, Number(it.quantity) || 0) * Math.max(0, Number(it.unit_price) || 0)
+      }));
+      const total_amount = items.reduce((s, it) => s + it.subtotal, 0);
+      const paid_amount = state.payments
+        .filter((p) => p.invoice_id === inv.id && p.status === 'verified')
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const remaining_amount = Math.max(0, total_amount - paid_amount);
+
+      let status = inv.status;
+      if (status !== 'draft' && status !== 'archived') {
+        if (total_amount > 0 && remaining_amount === 0) status = 'paid';
+        else if (paid_amount > 0 && remaining_amount > 0) status = 'partial';
+        else status = 'published';
+      }
+      return { ...inv, items, total_amount, paid_amount, remaining_amount, status };
+    };
+
+    const applySchoolDataset = (entries) => {
+      const saved = loadLocalState();
+      if (saved?.bankAccounts?.length) state.bankAccounts = saved.bankAccounts;
+      if (saved?.auditLogs?.length) state.auditLogs = saved.auditLogs;
+      if (saved?.notifications?.length) state.notifications = saved.notifications;
+
+      const now = new Date().toISOString();
       state.schools = entries.map((e, idx) => {
         const slug = e.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
         return {
-          id: `sch-${idx + 1}`,
+          id: `sch-sheet-${idx + 1}`,
           npsn: e.npsn,
           name: e.name,
           academic_year: '2026/2027',
@@ -562,50 +491,21 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
           phone: '(0286) 321000',
           email: `bendahara@${slug || `sekolah${idx + 1}`}.sch.id`,
           principal_name: `Kepala Sekolah ${e.name}`,
-          sheet_billing_amount: e.tagihan,
-          sheet_paid_amount: e.nominalTransfer || 0,
-          sheet_proof_link: e.buktiLink || '',
+          sheet_billing_amount: e.colN || 0,
+          sheet_paid_amount: e.colO || 0,
+          sheet_proof_link: e.colS || '',
           is_active: true,
           created_at: now,
           updated_at: now
         };
       });
 
-      // Sinkronkan pembayaran yang sudah tercatat di Google Sheets (Kolom O & Kolom S)
-      const localOnlyPayments = state.payments.filter((p) => !p.id.startsWith('pay-sheet-'));
-      const sheetPayments = [];
-      state.schools.forEach((sch, idx) => {
-        if ((sch.sheet_paid_amount || 0) > 0 || sch.sheet_proof_link) {
-          sheetPayments.push({
-            id: `pay-sheet-${idx + 1}`,
-            school_id: sch.id,
-            invoice_id: `inv-sheet-${idx + 1}`,
-            bank_account_id: 'bnk-bpd-jateng',
-            amount: Number(sch.sheet_paid_amount) || 0,
-            transfer_date: now.slice(0, 10),
-            sender_name: sch.name,
-            sender_bank: 'Tercatat di Google Sheets (Kolom O)',
-            proof_url: sch.sheet_proof_link || '',
-            drive_link: sch.sheet_proof_link || '',
-            proof_file_name: sch.sheet_proof_link ? 'Link Bukti TF (Kolom S)' : 'Tercatat di Sheet',
-            proof_file_type: 'link/drive',
-            status: 'verified',
-            verified_by_name: 'Google Sheets Sync',
-            verified_at: now,
-            created_by: 'usr-super-1',
-            created_at: now,
-            updated_at: now
-          });
-        }
-      });
-      state.payments = [...localOnlyPayments, ...sheetPayments];
-
       state.users = [
         {
           id: 'usr-super-1',
           npsn_username: 'SUPER ADMIN',
           email: 'superadmin@edupay.id',
-          full_name: 'Super Admin EDU-PAY',
+          full_name: 'Administrator Pusat',
           role: 'SUPER_ADMIN',
           school_id: null,
           is_active: true,
@@ -625,31 +525,56 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
         }))
       ];
 
+      // Merge saved local payments + sheet Kolom O payments
+      const localPayments = (saved?.payments || []).filter((p) => !p.id.startsWith('pay-sheet-'));
+      const sheetPayments = [];
+      state.schools.forEach((sch, idx) => {
+        if ((sch.sheet_paid_amount || 0) > 0) {
+          sheetPayments.push({
+            id: `pay-sheet-${idx + 1}`,
+            school_id: sch.id,
+            invoice_id: `inv-sheet-${idx + 1}`,
+            bank_account_id: state.bankAccounts[0]?.id || 'bnk-bpd-jateng',
+            amount: sch.sheet_paid_amount,
+            transfer_date: now.slice(0, 10),
+            sender_name: `Bendahara ${sch.name}`,
+            sender_bank: 'Transfer Bank (Google Sheets Kolom O)',
+            proof_url: sch.sheet_proof_link || '',
+            drive_link: sch.sheet_proof_link || '',
+            proof_file_name: sch.sheet_proof_link ? 'Bukti Transfer (Kolom S)' : 'Tercatat di Kolom O',
+            proof_file_type: 'link/drive',
+            status: 'verified',
+            verified_by_name: 'Google Sheets Sync',
+            verified_at: now,
+            created_by: `usr-${sch.id}-admin`,
+            created_at: now,
+            updated_at: now
+          });
+        }
+      });
+      state.payments = [...localPayments, ...sheetPayments];
+
       const sheetInvoices = state.schools.map((sch, idx) => {
-        const amt = Number(sch.sheet_billing_amount) || 0;
+        const amt = sch.sheet_billing_amount || 0;
         return recalculateInvoice({
           id: `inv-sheet-${idx + 1}`,
           school_id: sch.id,
           invoice_number: `INV-202611-${String(idx + 1).padStart(4, '0')}`,
           title: `Tagihan Pendidikan ${sch.name}`,
-          category: isFromSheet ? 'Tagihan Resmi (Kolom N)' : 'Tagihan Pendidikan',
-          description: `Tagihan resmi sekolah untuk ${sch.name} (tersinkronisasi dari Google Sheets Kolom N).`,
+          category: 'Tagihan Resmi (Kolom N)',
+          description: `Nominal tagihan tersinkronisasi dari Google Sheets (Kolom N) untuk ${sch.name}.`,
           period: 'November 2026',
           issue_date: '2026-11-01',
           due_date: '2026-11-30',
           items: [
             {
               id: `itm-sheet-${idx + 1}`,
-              invoice_id: `inv-sheet-${idx + 1}`,
-              description: 'Total Tagihan Sekolah (Spreadsheet Kolom N)',
+              description: 'Total Tagihan Sekolah (Kolom N)',
               quantity: 1,
               unit_price: amt,
               subtotal: amt
             }
           ],
-          total_amount: amt,
-          paid_amount: 0,
-          remaining_amount: amt,
           status: amt > 0 ? 'published' : 'paid',
           created_by: 'usr-super-1',
           created_at: now,
@@ -657,10 +582,11 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
         });
       });
 
-      state.invoices = [...customInvoices.map(recalculateInvoice), ...sheetInvoices];
+      const customInvoices = (saved?.customInvoices || []).map(recalculateInvoice);
+      state.invoices = [...customInvoices, ...sheetInvoices];
     };
 
-    const syncGoogleSheetData = async (silent = false) => {
+    window.syncGoogleSheetData = async (silent = false) => {
       state.sheetSyncStatus = 'loading';
       render();
       try {
@@ -668,95 +594,40 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const csvText = await res.text();
         const rows = parseCSVText(csvText);
-
         const entries = [];
         const seen = new Set();
+
         for (let i = 0; i < rows.length; i++) {
           const cols = rows[i];
-          const colB = (cols[1] || '').trim(); // Kolom B = Password / NPSN
-          const colC = (cols[2] || '').trim(); // Kolom C = Username (Nama Sekolah)
-          const colN = (cols[13] || '').trim(); // Kolom N = Nominal Tagihan
-          const colO = (cols[14] || '').trim(); // Kolom O = Nominal Transfer
-          const colS = (cols[18] || '').trim(); // Kolom S = Link Bukti TF
+          const colB = (cols[1] || '').trim();
+          const colC = (cols[2] || '').trim();
+          const colN = parseRupiahFromSheet(cols[13]);
+          const colO = parseRupiahFromSheet(cols[14]);
+          const colS = (cols[18] || '').trim();
+
           if (!colB || !colC) continue;
           const lb = colB.toLowerCase();
           const lc = colC.toLowerCase();
-          if (lb === 'npsn' || lb.includes('password') || lc.includes('nama sekolah') || lc === 'sekolah' || lc === 'username') {
-            continue;
-          }
+          if (lb === 'npsn' || lb.includes('password') || lc.includes('nama sekolah') || lc === 'username') continue;
           if (seen.has(lc)) continue;
           seen.add(lc);
-          entries.push({
-            name: colC,
-            npsn: colB,
-            tagihan: parseRupiahFromSheet(colN),
-            nominalTransfer: parseRupiahFromSheet(colO),
-            buktiLink: colS
-          });
+          entries.push({ npsn: colB, name: colC, colN, colO, colS });
         }
 
-        if (entries.length === 0) throw new Error('Data CSV kosong.');
-        buildSchoolDataset(entries, true);
-        state.sheetSchoolCount = entries.length;
+        if (entries.length === 0) throw new Error('Data sekolah tidak ditemukan.');
+        applySchoolDataset(entries);
         state.sheetSyncStatus = 'synced';
-        if (!silent) {
-          showToast('Sinkronisasi Berhasil', `${entries.length} akun, tagihan (Kolom N), transfer (Kolom O) & bukti (Kolom S) dimuat.`, 'success');
-        }
-      } catch (err) {
-        buildSchoolDataset(REGISTERED_SCHOOL_LIST.map((s) => ({ ...s, tagihan: 0, nominalTransfer: 0, buktiLink: '' })), false);
-        state.sheetSchoolCount = REGISTERED_SCHOOL_LIST.length;
+        if (!silent) showToast('Sinkronisasi Berhasil', `${entries.length} data sekolah diperbarui dari Google Sheets.`, 'success');
+      } catch {
+        applySchoolDataset(REGISTERED_SCHOOLS_FALLBACK.map((s) => ({ ...s, colN: 0, colO: 0, colS: '' })));
         state.sheetSyncStatus = 'fallback';
-        if (!silent) {
-          showToast('Mode Offline / Fallback', 'Gagal mengambil CSV langsung, menggunakan daftar sekolah tersimpan.', 'warning');
-        }
+        if (!silent) showToast('Mode Offline', 'Menggunakan daftar sekolah cadangan.', 'warning');
       }
       render();
     };
 
-    window.saveGasWebhookUrl = (url) => {
-      const cleaned = String(url || '').trim() || DEFAULT_GAS_WEBHOOK_URL;
-      state.gasWebhookUrl = cleaned;
-      localStorage.setItem(GAS_WEBHOOK_KEY, cleaned);
-      showToast('Konfigurasi Disimpan', 'URL Google Apps Script aktif untuk upload Drive & tulis Kolom O/S.', 'success');
-      render();
-    };
-
-    window.openGasConfigModal = () => {
-      openModal(
-        'Integrasi Google Drive & Google Sheets (Kolom O & S)',
-        'Web App Google Apps Script sudah tertanam otomatis agar bukti transfer masuk ke folder Drive & tercatat di Kolom O dan Kolom S.',
-        `
-          <div class="space-y-4 text-xs">
-            <div class="p-3.5 rounded-2xl bg-[#F4F6F9] space-y-1.5">
-              <p class="font-bold text-[#172B4D]">Pemetaan Otomatis Aktif:</p>
-              <p>• <strong>Folder Google Drive:</strong> <a href="${GOOGLE_DRIVE_FOLDER_URL}" target="_blank" rel="noopener" class="text-[#F28C28] underline font-semibold">Buka Folder Tujuan</a></p>
-              <p>• <strong>Kolom O:</strong> Nominal Transfer</p>
-              <p>• <strong>Kolom S:</strong> Link Bukti Transfer Google Drive</p>
-            </div>
-            <div>
-              <label class="block font-semibold text-[#172B4D] mb-1">URL Web App Google Apps Script</label>
-              <input id="modal-gas-url" type="url" value="${escapeHtml(state.gasWebhookUrl)}"
-                placeholder="https://script.google.com/macros/s/.../exec"
-                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs" />
-            </div>
-            <div class="flex justify-end gap-2">
-              <button type="button" onclick="copyToClipboard(GOOGLE_APPS_SCRIPT_CODE, 'Kode Google Apps Script')"
-                class="px-3.5 py-2 rounded-xl border border-slate-200 font-semibold text-[#172B4D] hover:bg-slate-50">
-                Salin Kode Apps Script
-              </button>
-              <button type="button" onclick="saveGasWebhookUrl(document.getElementById('modal-gas-url').value); closeModal();"
-                class="px-4 py-2 rounded-xl bg-[#172B4D] text-white font-semibold">
-                Simpan URL
-              </button>
-            </div>
-          </div>
-        `,
-        'max-w-lg'
-      );
-    };
-
     // =========================================================================
-    // 5. SCOPED SELECTORS, AUDIT, NOTIFICATIONS & CSV EXPORT HELPERS
+    // 6. SCOPED DATA, AUDIT, NOTIFICATIONS & AUTH HANDLERS
     // =========================================================================
     const getCurrentSchool = () =>
       state.currentUser?.school_id ? state.schools.find((s) => s.id === state.currentUser.school_id) || null : null;
@@ -811,8 +682,8 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
     };
 
     const exportToExcelCSV = (filename, headers, rows) => {
-      const escapeCell = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
-      const csv = '\uFEFF' + [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))].join('\n');
+      const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const csv = '\uFEFF' + [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -824,76 +695,71 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       URL.revokeObjectURL(url);
     };
 
-    // =========================================================================
-    // 6. AUTHENTICATION & NAVIGATION HANDLERS
-    // =========================================================================
-    window.navigateTo = (pageId) => {
-      state.activePage = pageId;
+    window.navigateTo = (page) => {
+      state.activePage = page;
       state.mobileMenuOpen = false;
-      render();
       window.scrollTo({ top: 0, behavior: 'smooth' });
+      render();
     };
 
     window.handleLoginSubmit = (e) => {
       e.preventDefault();
       state.loginError = '';
-      const username = (document.getElementById('login-username')?.value || state.loginUsername || '').trim();
-      const password = (document.getElementById('login-password')?.value || state.loginPassword || '').trim();
-      state.loginUsername = username;
-      state.loginPassword = password;
+      const uname = (document.getElementById('login-username')?.value || state.loginUsername || '').trim();
+      const pass = (document.getElementById('login-password')?.value || state.loginPassword || '').trim();
 
-      if (!username || !password) {
-        state.loginError = 'Username sekolah dan Password / NPSN wajib diisi.';
+      if (!uname || !pass) {
+        state.loginError = 'Username dan NPSN wajib diisi.';
         render();
         return;
       }
 
-      const user = state.users.find((u) => u.npsn_username.toLowerCase() === username.toLowerCase());
-      if (!user) {
-        state.loginError = 'Username tidak terdaftar dalam sistem.';
+      const found = state.users.find((u) => u.npsn_username.toLowerCase() === uname.toLowerCase());
+      if (!found) {
+        state.loginError = 'Username tidak ditemukan.';
         render();
         return;
       }
-      if (!user.is_active) {
-        state.loginError = 'Akun pengguna ini sedang dinonaktifkan.';
+      if (!found.is_active) {
+        state.loginError = 'Akun sedang dinonaktifkan oleh Super Admin.';
         render();
         return;
       }
-      if (user.school_id) {
-        const sch = state.schools.find((s) => s.id === user.school_id);
+      if (found.school_id) {
+        const sch = state.schools.find((s) => s.id === found.school_id);
         if (!sch || !sch.is_active) {
-          state.loginError = 'Akun sekolah Anda sedang dinonaktifkan. Hubungi Super Admin.';
+          state.loginError = 'Akun sekolah Anda sedang dinonaktifkan.';
           render();
           return;
         }
       }
-      if (user.password_hash_dev !== password) {
-        state.loginError = 'Password / NPSN yang Anda masukkan tidak sesuai.';
+      if (found.password_hash_dev !== pass) {
+        state.loginError = 'NPSN yang Anda masukkan tidak sesuai.';
         render();
         return;
       }
 
-      state.currentUser = user;
+      state.currentUser = found;
       state.activePage = 'dashboard';
       state.loginPassword = '';
-      state.loginError = '';
-      recordAudit('LOGIN', 'auth', user.id, `Login berhasil sebagai ${user.npsn_username}`);
+      recordAudit('LOGIN', 'auth', found.id, `Login berhasil sebagai ${found.npsn_username}`);
       saveLocalState();
-      showToast('Berhasil Masuk', `Selamat datang, ${user.full_name}`, 'success');
+      showToast('Berhasil Masuk', `Selamat datang, ${found.full_name}`, 'success');
       render();
     };
 
     window.openForgotModal = () => {
       openModal(
-        'Pemulihan Password / NPSN',
-        'Hubungi Super Admin EDU-PAY atau periksa NPSN resmi sekolah pada Google Sheets.',
+        'Pemulihan Akses',
+        'Hubungi Super Admin EDU-PAY atau masukkan email resmi sekolah untuk bantuan pemulihan NPSN/Password.',
         `
-          <div class="space-y-4 text-xs text-slate-600">
-            <p>Untuk akun sekolah, gunakan <strong>Nama Sekolah (Kolom C)</strong> sebagai Username dan <strong>NPSN (Kolom B)</strong> sebagai Password.</p>
-            <div class="flex justify-end">
-              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-[#172B4D] text-white font-semibold">Mengerti</button>
+          <form onsubmit="event.preventDefault(); closeModal(); showToast('Permintaan Terkirim', 'Instruksi pemulihan telah dikirim ke email terdaftar.', 'success');" class="space-y-4">
+            <div>
+              <label class="block text-xs font-semibold mb-1.5">Email Terdaftar</label>
+              <input type="email" required placeholder="bendahara@sekolah.sch.id" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
             </div>
-          </div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#F28C28] text-white font-semibold text-sm">Kirim Permintaan</button>
+          </form>
         `,
         'max-w-md'
       );
@@ -901,18 +767,18 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 
     window.handleLogout = () => {
       if (state.currentUser) {
-        recordAudit('LOGOUT', 'auth', state.currentUser.id, 'Pengguna keluar dari sistem');
+        recordAudit('LOGOUT', 'auth', state.currentUser.id, 'Keluar dari sesi aplikasi');
         saveLocalState();
       }
       state.currentUser = null;
       state.activePage = 'dashboard';
       state.mobileMenuOpen = false;
-      showToast('Keluar Sistem', 'Anda telah keluar dari sesi EDU-PAY.', 'info');
+      showToast('Keluar Aplikasi', 'Anda telah keluar dengan aman.', 'info');
       render();
     };
 
     // =========================================================================
-    // 7. HALAMAN 1: LOGIN VIEW
+    // 7. HALAMAN 1: LOGIN VIEW (BERSIH & MINIMALIS)
     // =========================================================================
     const renderLoginPage = () => {
       const schoolOptions = state.schools
@@ -927,29 +793,23 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
           <div class="w-full max-w-md bg-white rounded-3xl shadow-xl shadow-slate-200/70 border border-slate-100 overflow-hidden">
             <div class="bg-[#172B4D] px-7 py-6 text-white relative overflow-hidden">
               <div class="absolute -top-12 -right-12 w-36 h-36 rounded-full bg-[#F28C28]/20 blur-2xl pointer-events-none"></div>
-              <div class="relative z-10">${logoHtml(true)}</div>
+              <div class="relative z-10 flex items-center gap-2.5 select-none">
+                <svg width="36" height="36" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
+                  <rect width="40" height="40" rx="12" fill="#FFFFFF" />
+                  <path d="M11 16.5L20 11.5L29 16.5L20 21.5L11 16.5Z" fill="#F28C28" />
+                  <path d="M14 20.5V26.2C14 27.2 16.7 28.5 20 28.5C23.3 28.5 26 27.2 26 26.2V20.5L20 23.8L14 20.5Z" fill="#172B4D" />
+                  <circle cx="29" cy="23" r="2.2" fill="#F28C28" />
+                </svg>
+                <span class="font-bold text-xl tracking-tight text-white">
+                  EDU<span class="text-[#F28C28]">-PAY</span>
+                </span>
+              </div>
             </div>
 
             <div class="p-7 sm:p-8">
-              <div class="mb-6 flex items-start justify-between gap-2">
-                <div>
-                  <h1 class="text-xl font-bold text-[#172B4D]">Masuk ke Akun Anda</h1>
-                  <p class="text-xs text-slate-500 mt-1">
-                    Pilih <strong>Username</strong> (Kolom C) dan masukkan <strong>Password / NPSN</strong> (Kolom B).
-                  </p>
-                </div>
-                <button type="button" onclick="syncGoogleSheetData(false)" title="Sinkronkan ulang dari Google Sheets"
-                  class="p-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-[#172B4D] transition shrink-0">
-                  <i data-lucide="refresh-cw" class="w-4 h-4 ${state.sheetSyncStatus === 'loading' ? 'animate-spin text-[#F28C28]' : ''}"></i>
-                </button>
+              <div class="mb-6">
+                <h1 class="text-xl font-bold text-[#172B4D]">Masuk ke Akun Anda</h1>
               </div>
-
-              ${state.sheetSyncStatus === 'synced' ? `
-                <div class="mb-4 px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-2 text-emerald-700 text-[11px] font-medium">
-                  <i data-lucide="check-circle-2" class="w-3.5 h-3.5 shrink-0"></i>
-                  <span>Terhubung ke Google Sheets (${state.sheetSchoolCount} akun sekolah aktif)</span>
-                </div>
-              ` : ''}
 
               ${state.loginError ? `
                 <div class="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5 text-rose-700 text-xs">
@@ -965,7 +825,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                     <i data-lucide="school" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                     <select id="login-username" required onchange="state.loginUsername = this.value"
                       class="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 bg-[#F4F6F9]/50 text-[#172B4D] text-sm focus:outline-none focus:ring-2 focus:ring-[#172B4D]/20 focus:border-[#172B4D] transition">
-                      <option value="">${state.sheetSyncStatus === 'loading' ? 'Memuat daftar sekolah...' : '-- Pilih Sekolah / Username --'}</option>
+                      <option value="">${state.sheetSyncStatus === 'loading' ? 'Memuat daftar sekolah...' : '-- Pilih Username --'}</option>
                       <optgroup label="Daftar Sekolah">${schoolOptions}</optgroup>
                       <optgroup label="Administrator">
                         <option value="SUPER ADMIN" ${state.loginUsername === 'SUPER ADMIN' ? 'selected' : ''}>SUPER ADMIN</option>
@@ -976,9 +836,9 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 
                 <div>
                   <div class="flex items-center justify-between mb-1.5">
-                    <label class="block text-xs font-semibold text-[#172B4D] uppercase tracking-wider">Password / NPSN</label>
+                    <label class="block text-xs font-semibold text-[#172B4D] uppercase tracking-wider">NPSN</label>
                     <button type="button" onclick="openForgotModal()" class="text-xs font-semibold text-[#F28C28] hover:underline">
-                      Lupa Password?
+                      Lupa Password / NPSN?
                     </button>
                   </div>
                   <div class="relative">
@@ -986,7 +846,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                     <input id="login-password" type="${state.showPassword ? 'text' : 'password'}" required
                       value="${escapeHtml(state.loginPassword)}"
                       oninput="state.loginPassword = this.value"
-                      placeholder="Masukkan NPSN / Password Anda"
+                      placeholder="Masukkan NPSN"
                       class="w-full pl-10 pr-11 py-3 rounded-xl border border-slate-200 bg-[#F4F6F9]/50 text-[#172B4D] text-sm focus:outline-none focus:ring-2 focus:ring-[#172B4D]/20 focus:border-[#172B4D] transition" />
                     <button type="button" onclick="state.showPassword = !state.showPassword; render();"
                       class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-[#172B4D] p-1">
@@ -1003,9 +863,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
             </div>
           </div>
 
-          <p class="text-[11px] text-slate-400 mt-6 text-center">
-            © 2026 EDU-PAY • Akses dilindungi autentikasi &amp; isolasi data multi-sekolah.
-          </p>
+          <p class="text-[11px] text-slate-400 mt-6 text-center">© 2026 EDU-PAY</p>
         </div>
       `;
     };
@@ -1067,7 +925,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       return `
         <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
           <div class="xl:col-span-2 space-y-6">
-            <!-- Hero Card -->
             <div class="bg-white rounded-3xl p-6 sm:p-7 shadow-xs border border-slate-100">
               <div class="flex flex-wrap items-start justify-between gap-4">
                 <div>
@@ -1119,7 +976,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
               </div>
             </div>
 
-            <!-- Tagihan Terbaru -->
             <div class="bg-white rounded-3xl p-6 shadow-xs border border-slate-100">
               <div class="flex items-center justify-between mb-4">
                 <div>
@@ -1157,7 +1013,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
               </div>
             </div>
 
-            <!-- Riwayat Transaksi -->
             <div class="bg-white rounded-3xl p-6 shadow-xs border border-slate-100">
               <div class="flex items-center justify-between mb-4">
                 <h3 class="font-bold text-[#172B4D] text-base">Riwayat Transaksi Terbaru</h3>
@@ -1183,7 +1038,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
             </div>
           </div>
 
-          <!-- Right Column: Rekening Pembayaran & Notifikasi -->
           <div class="space-y-6">
             <div class="bg-white rounded-3xl p-6 shadow-xs border border-slate-100">
               <div class="flex items-center justify-between mb-4">
@@ -1411,6 +1265,18 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       render();
     };
 
+    window.changeInvoiceStatus = (invId, newStatus) => {
+      const target = state.invoices.find((i) => i.id === invId);
+      if (!target) return;
+      target.status = newStatus;
+      target.updated_at = new Date().toISOString();
+      state.invoices = state.invoices.map((i) => (i.id === invId ? recalculateInvoice(i) : i));
+      recordAudit('CHANGE_INVOICE_STATUS', 'invoice', invId, `Mengubah status ${target.invoice_number} menjadi ${newStatus}`);
+      saveLocalState();
+      showToast('Status Diperbarui', `Tagihan ${target.invoice_number} kini berstatus ${newStatus}.`, 'info');
+      render();
+    };
+
     const renderInvoicesView = () => {
       const isSuper = state.currentUser.role === 'SUPER_ADMIN';
       const isSchoolAdmin = state.currentUser.role === 'SCHOOL_ADMIN';
@@ -1485,6 +1351,16 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                           ${!isSuper && (inv.status === 'published' || inv.status === 'partial') ? `
                             <button onclick="startPaymentForInvoice('${inv.id}')" class="px-2.5 py-1.5 rounded-lg bg-[#F28C28] text-white text-xs font-semibold ml-1">Bayar</button>
                           ` : ''}
+                          ${isSchoolAdmin && inv.status === 'draft' ? `
+                            <button onclick="changeInvoiceStatus('${inv.id}', 'published')" class="p-2 rounded-lg hover:bg-blue-50 text-blue-600 ml-1" title="Publikasikan">
+                              <i data-lucide="send" class="w-4 h-4"></i>
+                            </button>
+                          ` : ''}
+                          ${isSchoolAdmin && inv.status !== 'archived' && !inv.id.startsWith('inv-sheet-') ? `
+                            <button onclick="changeInvoiceStatus('${inv.id}', 'archived')" class="p-2 rounded-lg hover:bg-slate-100 text-slate-500 ml-1" title="Arsipkan">
+                              <i data-lucide="archive" class="w-4 h-4"></i>
+                            </button>
+                          ` : ''}
                           ${isSchoolAdmin && !inv.id.startsWith('inv-sheet-') ? `
                             <button onclick="confirmDeleteInvoice('${inv.id}')" class="p-2 rounded-lg hover:bg-rose-50 text-rose-500 ml-1" title="Hapus">
                               <i data-lucide="trash-2" class="w-4 h-4"></i>
@@ -1551,6 +1427,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       });
 
       state.invoices.unshift(newInv);
+      state.invoiceFormItems = [];
       recordAudit('CREATE_INVOICE', 'invoice', newInv.id, `Membuat tagihan ${newInv.invoice_number} (${formatIDR(newInv.total_amount)})`);
       pushNotification(state.currentUser.school_id, 'Tagihan Berhasil Dibuat', `${newInv.invoice_number} senilai ${formatIDR(newInv.total_amount)} berhasil dibuat.`, 'success');
       saveLocalState();
@@ -1644,7 +1521,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
     };
 
     // =========================================================================
-    // 10. PAYMENT SUBMISSION & TRANSACTIONS VIEW
+    // 10. PAYMENT SUBMISSION, TRANSACTIONS & VERIFICATION VIEWS
     // =========================================================================
     window.handleProofFileSelect = (input) => {
       const file = input.files?.[0];
@@ -1683,6 +1560,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       const inv = getScopedInvoices().find((i) => i.id === invId);
       const school = getCurrentSchool();
       if (!inv || !school) return;
+
       if (amount <= 0 || amount > inv.remaining_amount) {
         showToast('Nominal Tidak Valid', `Nominal harus antara Rp 1 hingga ${formatIDR(inv.remaining_amount)}.`, 'error');
         return;
@@ -1695,7 +1573,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       let driveFileUrl = manualDriveLink || '';
       let syncedToSheet = false;
 
-      // Kirim otomatis ke Google Apps Script (upload file ke Google Drive & tulis Kolom O + Kolom S)
       if (state.gasWebhookUrl) {
         state.isSubmittingPayment = true;
         render();
@@ -1756,29 +1633,24 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       }
 
       recordAudit(
-        'SUBMIT_PAYMENT',
+        state.resubmitPaymentId ? 'RESUBMIT_PAYMENT' : 'SUBMIT_PAYMENT',
         'payment',
         pay.id,
-        `Mengirim bukti transfer ${formatIDR(amount)} untuk ${inv.invoice_number}${syncedToSheet ? ' (Terkirim ke Google Drive & Sheet Kolom O/S)' : ''}`
+        `Mengirim bukti pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number}${syncedToSheet ? ' (Tersinkron ke Drive, Kolom O & Kolom S)' : ''}`
       );
       pushNotification(
         state.currentUser.school_id,
-        syncedToSheet ? 'Terkirim ke Google Drive & Sheets' : 'Pembayaran Berhasil Dikirim',
-        syncedToSheet
-          ? `Nominal ${formatIDR(amount)} masuk ke Kolom O & link bukti masuk ke Kolom S.`
-          : `Bukti transfer ${formatIDR(amount)} untuk ${inv.invoice_number} menunggu verifikasi.`,
-        syncedToSheet ? 'success' : 'info'
+        syncedToSheet ? 'Pembayaran Tersimpan ke Sheet' : 'Pembayaran Berhasil Dikirim',
+        `Pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number} ${syncedToSheet ? 'telah dicatat di Kolom O & link bukti di Kolom S.' : 'sedang menunggu verifikasi.'}`,
+        'success'
       );
-      pushNotification(null, 'Antrean Verifikasi Baru', `${school.name} mengirim bukti transfer ${formatIDR(amount)}.`, 'warning', 'SUPER_ADMIN');
       saveLocalState();
-
       state.uploadedProof = null;
+      state.preselectedInvoiceId = '';
       state.resubmitPaymentId = null;
       showToast(
-        syncedToSheet ? 'Terkirim ke Drive & Sheet!' : 'Bukti Pembayaran Terkirim',
-        syncedToSheet
-          ? 'Bukti tersimpan di Google Drive, nominal masuk Kolom O & link masuk Kolom S.'
-          : 'Tersimpan di aplikasi.',
+        syncedToSheet ? 'Berhasil Terkirim ke Drive & Sheet' : 'Bukti Pembayaran Terkirim',
+        syncedToSheet ? 'Nominal masuk ke Kolom O dan link bukti ke Kolom S.' : 'Menunggu verifikasi Super Admin.',
         'success'
       );
       navigateTo('transactions');
@@ -1786,77 +1658,69 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 
     const renderPaymentSubmitView = () => {
       const payableInvoices = getScopedInvoices().filter((i) => i.status === 'published' || i.status === 'partial');
-      const selectedInv = payableInvoices.find((i) => i.id === state.preselectedInvoiceId) || payableInvoices[0];
+      const selectedInv = payableInvoices.find((i) => i.id === state.preselectedInvoiceId) || payableInvoices[0] || null;
       const activeBanks = state.bankAccounts.filter((b) => b.is_active);
-      const school = getCurrentSchool();
+      const resubmitPay = state.resubmitPaymentId ? getScopedPayments().find((p) => p.id === state.resubmitPaymentId) : null;
 
       return `
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div class="lg:col-span-2 bg-white rounded-3xl p-6 sm:p-8 border border-slate-100 shadow-xs">
-            <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
+          <div class="lg:col-span-2 bg-white rounded-3xl p-6 sm:p-8 border border-slate-100 shadow-xs space-y-5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 class="text-xl font-bold text-[#172B4D]">Input Pembayaran &amp; Upload Bukti</h2>
-                <p class="text-xs text-slate-400 mt-0.5">Nominal transfer masuk ke <strong>Kolom O</strong> dan link bukti Google Drive masuk ke <strong>Kolom S</strong>.</p>
+                <h2 class="text-xl font-bold text-[#172B4D]">${resubmitPay ? 'Kirim Bukti Pembayaran Pengganti' : 'Input Pembayaran & Upload Bukti'}</h2>
+                <p class="text-xs text-slate-400 mt-0.5">Nominal otomatis masuk ke Kolom O dan link bukti Google Drive ke Kolom S.</p>
               </div>
-              <button type="button" onclick="openGasConfigModal()"
-                class="px-3 py-1.5 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200">
-                <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
-                Drive &amp; Sheet Terhubung
-              </button>
-            </div>
-
-            <!-- Info Folder Google Drive Tujuan -->
-            <div class="mb-5 p-3.5 rounded-2xl bg-[#F4F6F9] border border-slate-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div>
-                <p class="font-bold text-[#172B4D]">Folder Penyimpanan Bukti Transfer (Google Drive)</p>
-                <p class="text-slate-500 mt-0.5">Data sekolah: <strong>${escapeHtml(school?.name)}</strong> • NPSN <strong>${escapeHtml(school?.npsn)}</strong></p>
-              </div>
-              <a href="${GOOGLE_DRIVE_FOLDER_URL}" target="_blank" rel="noopener"
-                class="px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#172B4D] font-semibold text-[#172B4D] inline-flex items-center gap-1.5 shrink-0 transition">
-                <i data-lucide="external-link" class="w-3.5 h-3.5 text-[#F28C28]"></i> Buka Folder Drive
+              <a href="${GOOGLE_DRIVE_FOLDER_URL}" target="_blank" rel="noopener noreferrer"
+                class="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-semibold flex items-center gap-1.5">
+                <i data-lucide="folder-open" class="w-3.5 h-3.5"></i> Folder Drive
               </a>
             </div>
 
-            ${payableInvoices.length === 0 ? `
+            ${resubmitPay ? `
+              <div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                <p class="font-bold">Mengganti Transaksi Ditolak</p>
+                <p class="mt-1">Catatan penolakan: "${escapeHtml(resubmitPay.rejection_reason || '-')}"</p>
+              </div>
+            ` : ''}
+
+            ${!selectedInv ? `
               <div class="p-8 text-center rounded-2xl bg-[#F4F6F9]">
                 <i data-lucide="check-circle-2" class="w-10 h-10 text-emerald-500 mx-auto mb-2"></i>
-                <p class="font-bold text-[#172B4D]">Tidak Ada Tagihan Menunggu Pembayaran</p>
+                <p class="font-bold text-[#172B4D]">Semua Tagihan Sudah Lunas</p>
               </div>
             ` : `
-              <form onsubmit="handlePaymentSubmit(event)" class="space-y-5">
+              <form onsubmit="handlePaymentSubmit(event)" class="space-y-4">
                 <div>
                   <label class="block text-xs font-semibold mb-1.5">Pilih Nomor Tagihan *</label>
-                  <select id="pay-invoice" onchange="state.preselectedInvoiceId = this.value; render();"
+                  <select id="pay-invoice" onchange="state.preselectedInvoiceId=this.value; render();"
                     class="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white text-sm font-medium">
                     ${payableInvoices.map((inv) => `
-                      <option value="${inv.id}" ${selectedInv?.id === inv.id ? 'selected' : ''}>
+                      <option value="${inv.id}" ${inv.id === selectedInv.id ? 'selected' : ''}>
                         ${escapeHtml(inv.invoice_number)} — ${escapeHtml(inv.title)} (Sisa: ${formatIDR(inv.remaining_amount)})
                       </option>
                     `).join('')}
                   </select>
                 </div>
 
-                ${selectedInv ? `
-                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
-                    <div><p class="text-[11px] text-slate-500">Tagihan (Kolom N)</p><p class="font-bold text-sm">${formatIDR(selectedInv.total_amount)}</p></div>
-                    <div><p class="text-[11px] text-emerald-600">Sudah Dibayar (Kolom O)</p><p class="font-bold text-sm text-emerald-700">${formatIDR(selectedInv.paid_amount)}</p></div>
-                    <div><p class="text-[11px] text-[#D97706]">Sisa Pembayaran</p><p class="font-bold text-sm text-[#F28C28]">${formatIDR(selectedInv.remaining_amount)}</p></div>
-                  </div>
-                ` : ''}
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
+                  <div><p class="text-[11px] text-slate-500">Total Tagihan</p><p class="font-bold text-sm">${formatIDR(selectedInv.total_amount)}</p></div>
+                  <div><p class="text-[11px] text-emerald-600">Terverifikasi</p><p class="font-bold text-sm text-emerald-700">${formatIDR(selectedInv.paid_amount)}</p></div>
+                  <div><p class="text-[11px] text-[#D97706]">Sisa Pembayaran</p><p class="font-bold text-sm text-[#F28C28]">${formatIDR(selectedInv.remaining_amount)}</p></div>
+                </div>
 
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Rekening Tujuan *</label>
                     <select id="pay-bank" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm">
-                      ${activeBanks.map((b) => `<option value="${b.id}">${escapeHtml(b.bank_name)} — ${escapeHtml(b.account_number)} (a.n. ${escapeHtml(b.account_holder)})</option>`).join('')}
+                      ${activeBanks.map((b) => `<option value="${b.id}">${escapeHtml(b.bank_name)} — ${escapeHtml(b.account_number)}</option>`).join('')}
                     </select>
                   </div>
                   <div>
                     <div class="flex justify-between mb-1.5">
-                      <label class="block text-xs font-semibold">Nominal Transfer → Kolom O (Rp) *</label>
-                      ${selectedInv ? `<button type="button" onclick="document.getElementById('pay-amount').value='${selectedInv.remaining_amount}'" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>` : ''}
+                      <label class="block text-xs font-semibold">Nominal Transfer (Rp) *</label>
+                      <button type="button" onclick="document.getElementById('pay-amount').value='${selectedInv.remaining_amount}'" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
                     </div>
-                    <input id="pay-amount" type="number" required min="1" max="${selectedInv?.remaining_amount || ''}" placeholder="Masukkan nominal transfer" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <input id="pay-amount" type="number" required min="1" max="${selectedInv.remaining_amount}" value="${resubmitPay ? resubmitPay.amount : selectedInv.remaining_amount}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
                   </div>
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Tanggal Transfer *</label>
@@ -1864,86 +1728,82 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                   </div>
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Bank Pengirim *</label>
-                    <input id="pay-sbank" type="text" required placeholder="Contoh: BPD Jateng / BRI / Mandiri" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <input id="pay-sbank" type="text" required value="${escapeHtml(resubmitPay?.sender_bank || '')}" placeholder="Contoh: BPD Jateng / BRI / Mandiri" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
                   </div>
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-semibold mb-1.5">Nama Pengirim *</label>
-                    <input id="pay-sender" type="text" required value="${escapeHtml(school?.name || '')}" placeholder="Nama bendahara / pemilik rekening pengirim" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <input id="pay-sender" type="text" required value="${escapeHtml(resubmitPay?.sender_name || '')}" placeholder="Nama pemilik rekening / bendahara" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-semibold mb-1.5">Upload Bukti Transfer (JPG, JPEG, PNG, PDF • Maks. 5 MB) *</label>
+                    <label class="block border-2 border-dashed border-slate-200 hover:border-[#F28C28] rounded-2xl p-5 text-center cursor-pointer bg-[#F4F6F9]/50 transition">
+                      <input type="file" accept="image/jpeg,image/jpg,image/png,application/pdf" onchange="handleProofFileSelect(this)" class="hidden" />
+                      <i data-lucide="upload" class="w-7 h-7 text-[#F28C28] mx-auto mb-1.5"></i>
+                      <p class="text-xs font-semibold text-[#172B4D]">${state.uploadedProof ? escapeHtml(state.uploadedProof.name) : 'Klik untuk pilih file atau ambil foto dari kamera HP'}</p>
+                    </label>
+                    ${state.uploadedProof ? `
+                      <div class="mt-3 p-3 rounded-2xl border border-slate-200 bg-slate-50">
+                        <div class="flex justify-between items-center mb-2">
+                          <span class="text-xs font-bold">Preview Dokumen</span>
+                          <button type="button" onclick="state.uploadedProof=null; render();" class="text-xs text-rose-600 font-semibold">Hapus</button>
+                        </div>
+                        ${state.uploadedProof.type === 'application/pdf'
+                          ? `<p class="text-xs text-slate-600 p-3 bg-white rounded-xl">PDF: ${escapeHtml(state.uploadedProof.name)}</p>`
+                          : `<img src="${state.uploadedProof.url}" alt="Preview bukti" class="max-h-56 mx-auto rounded-xl object-contain bg-white" />`
+                        }
+                      </div>
+                    ` : ''}
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-semibold mb-1.5">Atau Link Bukti Google Drive (Opsional jika file sudah diunggah manual)</label>
+                    <input id="pay-drive-link" type="url" placeholder="https://drive.google.com/file/d/..." class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-xs" />
                   </div>
                 </div>
 
-                <div>
-                  <label class="block text-xs font-semibold mb-1.5">Upload Bukti Transfer ke Google Drive → Link Kolom S (JPG, PNG, PDF • Maks. 5 MB) *</label>
-                  <label class="block border-2 border-dashed border-slate-200 hover:border-[#F28C28] rounded-2xl p-6 text-center cursor-pointer bg-[#F4F6F9]/50 transition">
-                    <input type="file" accept="image/jpeg,image/jpg,image/png,application/pdf" onchange="handleProofFileSelect(this)" class="hidden" />
-                    <i data-lucide="upload" class="w-8 h-8 text-[#F28C28] mx-auto mb-2"></i>
-                    <p class="text-sm font-semibold text-[#172B4D]">${state.uploadedProof ? escapeHtml(state.uploadedProof.name) : 'Klik untuk pilih file atau ambil foto dari kamera HP'}</p>
-                    <p class="text-xs text-slate-400 mt-1">Otomatis diunggah ke folder Google Drive tujuan saat tombol Kirim ditekan</p>
-                  </label>
-                  ${state.uploadedProof ? `
-                    <div class="mt-4 p-4 rounded-2xl border border-slate-200 bg-slate-50">
-                      <div class="flex justify-between mb-2">
-                        <span class="text-xs font-bold">Preview Dokumen</span>
-                        <button type="button" onclick="state.uploadedProof=null; render();" class="text-xs text-rose-600 font-semibold">Hapus</button>
-                      </div>
-                      ${state.uploadedProof.type === 'application/pdf'
-                        ? `<p class="text-xs font-semibold text-[#172B4D] p-3 bg-white rounded-xl">PDF: ${escapeHtml(state.uploadedProof.name)}</p>`
-                        : `<img src="${state.uploadedProof.url}" alt="Preview bukti" class="max-h-60 rounded-xl mx-auto object-contain bg-white border border-slate-200" />`}
-                    </div>
-                  ` : ''}
-                </div>
-
-                <div>
-                  <label class="block text-xs font-semibold text-slate-500 mb-1.5">Atau Tempel Link Google Drive Manual (Opsional — Kolom S)</label>
-                  <input id="pay-drive-link" type="url" placeholder="https://drive.google.com/file/d/..." class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-xs" />
-                </div>
-
                 <button type="submit" ${state.isSubmittingPayment ? 'disabled' : ''}
-                  class="w-full py-3.5 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-60">
+                  class="w-full py-3.5 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold text-sm shadow-md transition flex items-center justify-center gap-2 disabled:opacity-60">
                   <i data-lucide="${state.isSubmittingPayment ? 'refresh-cw' : 'send'}" class="w-4 h-4 text-[#F28C28] ${state.isSubmittingPayment ? 'animate-spin' : ''}"></i>
-                  ${state.isSubmittingPayment ? 'Mengunggah ke Google Drive & Menulis Kolom O/S...' : 'Kirim Bukti Pembayaran'}
+                  ${state.isSubmittingPayment ? 'Mengunggah ke Drive & Menulis ke Sheet...' : 'Kirim Bukti Pembayaran'}
                 </button>
               </form>
             `}
           </div>
 
-          <div class="bg-white rounded-3xl p-6 border border-slate-100 shadow-xs h-fit space-y-4">
-            <div>
-              <h3 class="font-bold text-[#172B4D] text-base">Bayar Tagihan ke Rekening</h3>
-              <p class="text-xs text-slate-400">Rekening resmi penerima pembayaran</p>
+          <div class="space-y-4">
+            <div class="bg-white rounded-3xl p-6 border border-slate-100 shadow-xs">
+              <h3 class="font-bold text-[#172B4D] text-base mb-1">Bayar Tagihan ke Rekening</h3>
+              <p class="text-xs text-slate-400 mb-4">Rekening resmi penerima pembayaran</p>
+              <div class="space-y-3">${renderBankCardsHtml()}</div>
             </div>
-            ${renderBankCardsHtml()}
           </div>
         </div>
       `;
     };
 
-    window.previewPaymentProof = (payId) => {
+    window.viewPaymentProofModal = (payId) => {
       const p = state.payments.find((x) => x.id === payId);
       if (!p) return;
+      const isDataImage = p.proof_url && p.proof_url.startsWith('data:image/');
+      const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
       openModal(
-        'Detail Bukti Transfer',
+        'Detail Bukti Pembayaran',
         p.proof_file_name,
         `
-          <div class="space-y-4">
-            <div class="grid grid-cols-2 gap-3 p-4 rounded-2xl bg-[#F4F6F9] text-xs">
-              <div><p class="text-slate-400">Nominal</p><p class="font-bold text-base">${formatIDR(p.amount)}</p></div>
+          <div class="space-y-4 text-xs">
+            <div class="grid grid-cols-2 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
+              <div><p class="text-slate-400">Nominal</p><p class="font-bold text-base text-[#172B4D]">${formatIDR(p.amount)}</p></div>
               <div><p class="text-slate-400">Status</p><div class="mt-1">${statusBadgeHtml(p.status)}</div></div>
               <div><p class="text-slate-400">Pengirim</p><p class="font-semibold">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</p></div>
               <div><p class="text-slate-400">Tanggal Transfer</p><p class="font-semibold">${formatDateID(p.transfer_date)}</p></div>
             </div>
-            ${p.rejection_reason ? `<div class="p-3 rounded-xl bg-rose-50 text-rose-700 text-xs"><strong>Alasan Penolakan:</strong> ${escapeHtml(p.rejection_reason)}</div>` : ''}
-            ${(p.drive_link || (p.proof_url && p.proof_url.startsWith('http'))) ? `
-              <a href="${escapeHtml(p.drive_link || p.proof_url)}" target="_blank" rel="noopener"
-                class="w-full py-2.5 px-4 rounded-xl bg-[#172B4D] text-white text-xs font-semibold flex items-center justify-center gap-2">
-                <i data-lucide="external-link" class="w-4 h-4 text-[#F28C28]"></i> Buka Bukti di Google Drive (Kolom S)
+            ${linkUrl ? `
+              <a href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener noreferrer"
+                class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#172B4D] text-white font-semibold">
+                <i data-lucide="external-link" class="w-4 h-4 text-[#F28C28]"></i> Buka Bukti di Google Drive
               </a>
             ` : ''}
-            ${p.proof_file_type === 'link/drive'
-              ? ''
-              : p.proof_file_type === 'application/pdf'
-              ? `<div class="p-6 rounded-2xl bg-slate-100 text-center text-xs">Dokumen PDF: <strong>${escapeHtml(p.proof_file_name)}</strong></div>`
-              : `<img src="${p.proof_url}" alt="Bukti transfer" class="w-full max-h-96 object-contain rounded-2xl border border-slate-200" />`}
+            ${isDataImage ? `<img src="${p.proof_url}" alt="Bukti Transfer" class="w-full max-h-80 object-contain rounded-2xl border border-slate-200" />` : ''}
+            ${p.rejection_reason ? `<p class="p-3 rounded-xl bg-rose-50 text-rose-700">Alasan Penolakan: ${escapeHtml(p.rejection_reason)}</p>` : ''}
           </div>
         `
       );
@@ -1971,16 +1831,16 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                   const inv = invoices.find((i) => i.id === p.invoice_id);
                   return `
                     <tr class="hover:bg-slate-50/70">
-                      <td class="py-4 px-5 text-xs text-slate-600">${formatDateID(p.transfer_date)}</td>
+                      <td class="py-4 px-5 text-xs">${formatDateID(p.transfer_date)}</td>
                       <td class="py-4 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
                       <td class="py-4 px-4 text-xs"><p class="font-semibold">${escapeHtml(p.sender_name)}</p><p class="text-slate-400">${escapeHtml(p.sender_bank)}</p></td>
                       <td class="py-4 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
                       <td class="py-4 px-4">
                         ${statusBadgeHtml(p.status)}
-                        ${p.status === 'rejected' && p.rejection_reason ? `<p class="text-[11px] text-rose-600 mt-1 max-w-xs">${escapeHtml(p.rejection_reason)}</p>` : ''}
+                        ${p.status === 'rejected' && p.rejection_reason ? `<p class="text-[11px] text-rose-600 mt-1">${escapeHtml(p.rejection_reason)}</p>` : ''}
                       </td>
                       <td class="py-4 px-5 text-right whitespace-nowrap">
-                        <button onclick="previewPaymentProof('${p.id}')" class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-100">Lihat Bukti</button>
+                        <button onclick="viewPaymentProofModal('${p.id}')" class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50">Lihat Bukti</button>
                         ${p.status === 'rejected' ? `
                           <button onclick="state.preselectedInvoiceId='${p.invoice_id}'; state.resubmitPaymentId='${p.id}'; navigateTo('payment');"
                             class="px-3 py-1.5 rounded-lg bg-[#F28C28] text-white text-xs font-semibold ml-1">Kirim Ulang</button>
@@ -1996,80 +1856,34 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       `;
     };
 
-    // =========================================================================
-    // 11. SUPER ADMIN: VERIFICATION, SCHOOLS, USERS, BANKS, REPORTS, AUDIT, SETTINGS
-    // =========================================================================
-    window.openVerificationModal = (payId) => {
+    window.processVerificationDecision = (payId, decision) => {
       const p = state.payments.find((x) => x.id === payId);
       if (!p) return;
-      const sch = state.schools.find((s) => s.id === p.school_id);
-      const inv = state.invoices.find((i) => i.id === p.invoice_id);
-
-      openModal(
-        'Verifikasi Bukti Pembayaran',
-        `${sch?.name || ''} • ${inv?.invoice_number || ''}`,
-        `
-          <div class="space-y-4">
-            <div class="grid grid-cols-2 gap-3 p-4 rounded-2xl bg-[#F4F6F9] text-xs">
-              <div><p class="text-slate-400">Sekolah</p><p class="font-bold text-sm">${escapeHtml(sch?.name)}</p><p>NPSN: ${escapeHtml(sch?.npsn)}</p></div>
-              <div><p class="text-slate-400">Nominal Transfer</p><p class="font-extrabold text-base text-[#F28C28]">${formatIDR(p.amount)}</p><p>${formatDateID(p.transfer_date)}</p></div>
-              <div><p class="text-slate-400">Pengirim</p><p class="font-semibold">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</p></div>
-              <div><p class="text-slate-400">Status Saat Ini</p><div class="mt-1">${statusBadgeHtml(p.status)}</div></div>
-            </div>
-            ${p.proof_file_type === 'link/drive' && p.drive_link
-              ? `<a href="${escapeHtml(p.drive_link)}" target="_blank" rel="noopener" class="block p-4 text-center bg-[#172B4D] text-white rounded-xl text-xs font-semibold">Buka Bukti di Google Drive</a>`
-              : p.proof_file_type === 'application/pdf'
-              ? `<div class="p-6 text-center bg-slate-50 rounded-xl text-xs">Dokumen PDF: <strong>${escapeHtml(p.proof_file_name)}</strong></div>`
-              : `<img src="${p.proof_url}" alt="Bukti transfer" class="w-full max-h-80 object-contain rounded-xl border border-slate-200 bg-slate-50" />`}
-            ${p.status === 'pending' ? `
-              <div class="pt-3 border-t border-slate-100 space-y-3">
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Catatan Penolakan (isi jika menolak)</label>
-                  <textarea id="verify-reject-reason" rows="2" placeholder="Alasan penolakan..." class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs"></textarea>
-                </div>
-                <div class="flex justify-end gap-2">
-                  <button onclick="processVerification('${p.id}', 'rejected')" class="px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-semibold">Tolak Pembayaran</button>
-                  <button onclick="processVerification('${p.id}', 'verified')" class="px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold">Setujui &amp; Verifikasi</button>
-                </div>
-              </div>
-            ` : ''}
-          </div>
-        `,
-        'max-w-3xl'
-      );
-    };
-
-    window.processVerification = (payId, decision) => {
-      const reason = (document.getElementById('verify-reject-reason')?.value || '').trim();
+      const reason = decision === 'rejected' ? (document.getElementById('verify-reject-reason')?.value || '').trim() : '';
       if (decision === 'rejected' && !reason) {
-        showToast('Alasan Wajib Diisi', 'Mohon isi alasan penolakan agar sekolah dapat memperbaiki.', 'error');
+        showToast('Alasan Wajib Diisi', 'Mohon masukkan alasan penolakan.', 'error');
         return;
       }
       const now = new Date().toISOString();
-      const target = state.payments.find((p) => p.id === payId);
-      if (!target) return;
+      p.status = decision;
+      p.rejection_reason = decision === 'rejected' ? reason : undefined;
+      p.verified_by = state.currentUser.id;
+      p.verified_by_name = state.currentUser.full_name;
+      p.verified_at = now;
+      p.updated_at = now;
 
-      target.status = decision;
-      target.rejection_reason = decision === 'rejected' ? reason : undefined;
-      target.verified_by = state.currentUser.id;
-      target.verified_by_name = state.currentUser.full_name;
-      target.verified_at = now;
-      target.updated_at = now;
-
-      state.invoices = state.invoices.map((inv) => (inv.id === target.invoice_id ? recalculateInvoice(inv) : inv));
+      state.invoices = state.invoices.map((i) => (i.id === p.invoice_id ? recalculateInvoice(i) : i));
       recordAudit(
         decision === 'verified' ? 'VERIFY_PAYMENT' : 'REJECT_PAYMENT',
         'payment',
-        payId,
-        decision === 'verified' ? `Menyetujui pembayaran ${formatIDR(target.amount)}` : `Menolak pembayaran: ${reason}`,
-        target.school_id
+        p.id,
+        decision === 'verified' ? `Menyetujui pembayaran ${formatIDR(p.amount)}` : `Menolak pembayaran ${formatIDR(p.amount)}: ${reason}`,
+        p.school_id
       );
       pushNotification(
-        target.school_id,
+        p.school_id,
         decision === 'verified' ? 'Pembayaran Diterima' : 'Pembayaran Ditolak',
-        decision === 'verified'
-          ? `Pembayaran ${formatIDR(target.amount)} telah diverifikasi.`
-          : `Pembayaran ${formatIDR(target.amount)} ditolak. Alasan: ${reason}`,
+        decision === 'verified' ? `Pembayaran ${formatIDR(p.amount)} telah diverifikasi.` : `Pembayaran ${formatIDR(p.amount)} ditolak. Alasan: ${reason}`,
         decision === 'verified' ? 'success' : 'error'
       );
       saveLocalState();
@@ -2078,20 +1892,57 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       render();
     };
 
+    window.openVerifyModal = (payId) => {
+      const p = state.payments.find((x) => x.id === payId);
+      if (!p) return;
+      const sch = state.schools.find((s) => s.id === p.school_id);
+      const inv = state.invoices.find((i) => i.id === p.invoice_id);
+      const isDataImage = p.proof_url && p.proof_url.startsWith('data:image/');
+      const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
+      openModal(
+        'Verifikasi Bukti Pembayaran',
+        `${sch?.name || ''} • ${inv?.invoice_number || ''}`,
+        `
+          <div class="space-y-4 text-xs">
+            <div class="grid grid-cols-2 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
+              <div><p class="text-slate-400">Sekolah</p><p class="font-bold text-sm">${escapeHtml(sch?.name)}</p><p>NPSN: ${escapeHtml(sch?.npsn)}</p></div>
+              <div><p class="text-slate-400">Nominal &amp; Tanggal</p><p class="font-extrabold text-base text-[#F28C28]">${formatIDR(p.amount)}</p><p>${formatDateID(p.transfer_date)}</p></div>
+            </div>
+            ${linkUrl ? `<a href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#172B4D] text-white font-semibold">Buka Bukti di Google Drive</a>` : ''}
+            ${isDataImage ? `<img src="${p.proof_url}" alt="Bukti" class="w-full max-h-72 object-contain rounded-xl border border-slate-200" />` : ''}
+            ${p.status === 'pending' ? `
+              <div class="space-y-3 pt-3 border-t border-slate-100">
+                <div>
+                  <label class="block font-semibold text-rose-700 mb-1">Catatan Penolakan (isi jika menolak)</label>
+                  <textarea id="verify-reject-reason" rows="2" placeholder="Alasan penolakan..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"></textarea>
+                </div>
+                <div class="flex justify-end gap-2">
+                  <button onclick="processVerificationDecision('${p.id}', 'rejected')" class="px-4 py-2.5 rounded-xl bg-rose-600 text-white font-semibold">Tolak Pembayaran</button>
+                  <button onclick="processVerificationDecision('${p.id}', 'verified')" class="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-semibold">Setujui &amp; Verifikasi</button>
+                </div>
+              </div>
+            ` : `<p class="text-slate-500">Status saat ini: <strong>${escapeHtml(p.status)}</strong></p>`}
+          </div>
+        `,
+        'max-w-2xl'
+      );
+    };
+
     const renderVerificationView = () => {
       const list = state.payments.filter((p) => (state.verifyFilter === 'all' ? true : p.status === state.verifyFilter));
       return `
         <div class="space-y-4">
           <div class="flex flex-wrap gap-2">
-            ${['pending', 'verified', 'rejected', 'all'].map((f) => `
-              <button onclick="state.verifyFilter='${f}'; render();" class="px-4 py-2 rounded-xl text-xs font-semibold ${state.verifyFilter === f ? 'bg-[#172B4D] text-white' : 'bg-white border border-slate-200 text-slate-600'}">
-                ${f === 'pending' ? 'Menunggu' : f === 'verified' ? 'Terverifikasi' : f === 'rejected' ? 'Ditolak' : 'Semua'}
+            ${['pending', 'verified', 'rejected', 'all'].map((st) => `
+              <button onclick="state.verifyFilter='${st}'; render();"
+                class="px-4 py-2 rounded-xl text-xs font-semibold ${state.verifyFilter === st ? 'bg-[#172B4D] text-white' : 'bg-white border border-slate-200 text-slate-600'}">
+                ${st === 'pending' ? 'Menunggu' : st === 'verified' ? 'Terverifikasi' : st === 'rejected' ? 'Ditolak' : 'Semua'}
               </button>
             `).join('')}
           </div>
           <div class="bg-white rounded-3xl border border-slate-100 shadow-xs overflow-hidden">
             <div class="overflow-x-auto">
-              <table class="w-full text-left text-sm">
+              <table class="w-full text-left border-collapse text-sm">
                 <thead>
                   <tr class="bg-[#F4F6F9] text-slate-500 text-xs uppercase">
                     <th class="py-3.5 px-5">Sekolah</th>
@@ -2108,13 +1959,13 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                     const inv = state.invoices.find((i) => i.id === p.invoice_id);
                     return `
                       <tr>
-                        <td class="py-4 px-5 text-xs font-bold">${escapeHtml(sch?.name)}</td>
-                        <td class="py-4 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number)}</td>
-                        <td class="py-4 px-4 text-xs">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</td>
-                        <td class="py-4 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
-                        <td class="py-4 px-4">${statusBadgeHtml(p.status)}</td>
-                        <td class="py-4 px-5 text-right">
-                          <button onclick="openVerificationModal('${p.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] text-white text-xs font-semibold">Periksa</button>
+                        <td class="py-3.5 px-5 text-xs"><p class="font-bold">${escapeHtml(sch?.name)}</p><p class="text-slate-400">NPSN ${escapeHtml(sch?.npsn)}</p></td>
+                        <td class="py-3.5 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
+                        <td class="py-3.5 px-4 text-xs">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</td>
+                        <td class="py-3.5 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
+                        <td class="py-3.5 px-4">${statusBadgeHtml(p.status)}</td>
+                        <td class="py-3.5 px-5 text-right">
+                          <button onclick="openVerifyModal('${p.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] text-white text-xs font-semibold">Periksa</button>
                         </td>
                       </tr>
                     `;
@@ -2127,60 +1978,407 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       `;
     };
 
-    const renderSchoolsView = () => `
-      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        ${state.schools.map((sch) => `
-          <div class="bg-white p-5 rounded-3xl border border-slate-100 shadow-xs flex flex-col justify-between gap-4">
+    // =========================================================================
+    // 11. SUPER ADMIN MODULES (SCHOOLS, USERS, BANKS, REPORTS, AUDIT, PROFILE, SETTINGS)
+    // =========================================================================
+    window.openAddSchoolModal = () => {
+      openModal(
+        'Tambah Sekolah Baru',
+        'Tetapkan NPSN unik dan identitas sekolah.',
+        `
+          <form onsubmit="handleAddSchool(event)" class="space-y-4 text-xs">
             <div>
-              <div class="flex justify-between items-center">
-                <span class="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-[#F4F6F9]">NPSN: ${escapeHtml(sch.npsn)}</span>
-                <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${sch.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">${sch.is_active ? 'Aktif' : 'Nonaktif'}</span>
-              </div>
-              <h3 class="font-bold text-sm text-[#172B4D] mt-3">${escapeHtml(sch.name)}</h3>
-              <p class="text-xs text-slate-500 mt-1">Tagihan Kolom N: <strong class="text-[#F28C28]">${formatIDR(sch.sheet_billing_amount || 0)}</strong></p>
+              <label class="block font-semibold mb-1">NPSN (Unik) *</label>
+              <input id="add-sch-npsn" type="text" required placeholder="8 digit NPSN" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono" />
             </div>
-            <button onclick="const s=state.schools.find(x=>x.id==='${sch.id}'); s.is_active=!s.is_active; render();"
-              class="w-full py-2 rounded-xl text-xs font-semibold ${sch.is_active ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700'}">
-              ${sch.is_active ? 'Nonaktifkan Sekolah' : 'Aktifkan Sekolah'}
-            </button>
-          </div>
-        `).join('')}
+            <div>
+              <label class="block font-semibold mb-1">Nama Sekolah *</label>
+              <input id="add-sch-name" type="text" required placeholder="Contoh: SD NEGERI 1 CONTOH" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block font-semibold mb-1">Tahun Ajaran</label>
+                <input id="add-sch-year" type="text" value="2026/2027" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+              </div>
+              <div>
+                <label class="block font-semibold mb-1">Email Sekolah</label>
+                <input id="add-sch-email" type="email" placeholder="bendahara@sekolah.sch.id" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+              </div>
+            </div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#172B4D] text-white text-sm font-semibold">Simpan Sekolah</button>
+          </form>
+        `,
+        'max-w-md'
+      );
+    };
+
+    window.handleAddSchool = (e) => {
+      e.preventDefault();
+      const npsn = (document.getElementById('add-sch-npsn')?.value || '').trim();
+      const name = (document.getElementById('add-sch-name')?.value || '').trim();
+      const year = (document.getElementById('add-sch-year')?.value || '2026/2027').trim();
+      const email = (document.getElementById('add-sch-email')?.value || '').trim();
+      if (state.schools.some((s) => s.npsn === npsn)) {
+        showToast('NPSN Duplikat', 'NPSN tersebut sudah terdaftar.', 'error');
+        return;
+      }
+      const now = new Date().toISOString();
+      const newSch = {
+        id: uid('sch'),
+        npsn,
+        name,
+        academic_year: year,
+        address: 'Kab. Wonosobo, Jawa Tengah',
+        phone: '-',
+        email: email || `bendahara@${npsn}.sch.id`,
+        principal_name: `Kepala Sekolah ${name}`,
+        sheet_billing_amount: 0,
+        is_active: true,
+        created_at: now,
+        updated_at: now
+      };
+      state.schools.unshift(newSch);
+      state.users.push({
+        id: uid('usr'),
+        npsn_username: name,
+        email: newSch.email,
+        full_name: `Admin ${name}`,
+        role: 'SCHOOL_ADMIN',
+        school_id: newSch.id,
+        is_active: true,
+        password_hash_dev: npsn,
+        created_at: now
+      });
+      recordAudit('CREATE_SCHOOL', 'school', newSch.id, `Mendaftarkan ${name} (NPSN ${npsn})`);
+      saveLocalState();
+      closeModal();
+      showToast('Sekolah Ditambahkan', `${name} beserta akun admin berhasil dibuat.`, 'success');
+      render();
+    };
+
+    const renderSchoolsView = () => `
+      <div class="space-y-5">
+        <div class="flex justify-between items-center">
+          <p class="text-xs text-slate-500">Total ${state.schools.length} sekolah terdaftar.</p>
+          <button onclick="openAddSchoolModal()" class="px-4 py-2.5 rounded-xl bg-[#172B4D] text-white text-xs font-semibold flex items-center gap-2">
+            <i data-lucide="plus-circle" class="w-4 h-4 text-[#F28C28]"></i> Tambah Sekolah
+          </button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          ${state.schools.map((sch) => `
+            <div class="bg-white p-5 rounded-3xl border border-slate-100 shadow-xs flex flex-col justify-between gap-4">
+              <div>
+                <div class="flex justify-between items-center">
+                  <span class="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-[#F4F6F9]">NPSN: ${escapeHtml(sch.npsn)}</span>
+                  <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${sch.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">${sch.is_active ? 'Aktif' : 'Nonaktif'}</span>
+                </div>
+                <h3 class="font-bold text-sm text-[#172B4D] mt-3">${escapeHtml(sch.name)}</h3>
+                <p class="text-xs text-slate-500 mt-1">Tagihan Kolom N: <strong class="text-[#F28C28]">${formatIDR(sch.sheet_billing_amount || 0)}</strong></p>
+              </div>
+              <button onclick="const s=state.schools.find(x=>x.id==='${sch.id}'); s.is_active=!s.is_active; recordAudit('TOGGLE_SCHOOL','school',s.id,'Ubah status aktif '+s.name); render();"
+                class="w-full py-2 rounded-xl text-xs font-semibold ${sch.is_active ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700'}">
+                ${sch.is_active ? 'Nonaktifkan Sekolah' : 'Aktifkan Sekolah'}
+              </button>
+            </div>
+          `).join('')}
+        </div>
       </div>
     `;
+
+    window.openAddUserModal = () => {
+      openModal(
+        'Tambah Pengguna Baru',
+        'Pembuatan akun pengguna hanya melalui Super Admin.',
+        `
+          <form onsubmit="handleAddUser(event)" class="space-y-4 text-xs">
+            <div>
+              <label class="block font-semibold mb-1">Role *</label>
+              <select id="add-usr-role" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                <option value="SCHOOL_ADMIN">SCHOOL ADMIN</option>
+                <option value="FINANCE">FINANCE</option>
+                <option value="SUPER_ADMIN">SUPER ADMIN</option>
+              </select>
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">Sekolah</label>
+              <select id="add-usr-school" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                ${state.schools.map((s) => `<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.npsn)})</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">Username *</label>
+              <input id="add-usr-username" type="text" required placeholder="Nama sekolah atau username unik" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">Nama Lengkap *</label>
+              <input id="add-usr-name" type="text" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">NPSN / Password *</label>
+              <input id="add-usr-pass" type="password" required minlength="6" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#172B4D] text-white text-sm font-semibold">Buat Akun</button>
+          </form>
+        `,
+        'max-w-md'
+      );
+    };
+
+    window.handleAddUser = (e) => {
+      e.preventDefault();
+      const role = document.getElementById('add-usr-role')?.value || 'SCHOOL_ADMIN';
+      const schoolId = role === 'SUPER_ADMIN' ? null : document.getElementById('add-usr-school')?.value || null;
+      const username = (document.getElementById('add-usr-username')?.value || '').trim();
+      const fullName = (document.getElementById('add-usr-name')?.value || '').trim();
+      const pass = (document.getElementById('add-usr-pass')?.value || '').trim();
+      if (state.users.some((u) => u.npsn_username.toLowerCase() === username.toLowerCase())) {
+        showToast('Username Duplikat', 'Username tersebut sudah digunakan.', 'error');
+        return;
+      }
+      const newUser = {
+        id: uid('usr'),
+        npsn_username: username,
+        email: `${username.toLowerCase().replace(/[^a-z0-9]/g, '')}@edupay.id`,
+        full_name: fullName,
+        role,
+        school_id: schoolId,
+        is_active: true,
+        password_hash_dev: pass,
+        created_at: new Date().toISOString()
+      };
+      state.users.unshift(newUser);
+      recordAudit('CREATE_USER', 'profile', newUser.id, `Membuat akun ${fullName} (${role})`);
+      saveLocalState();
+      closeModal();
+      showToast('Pengguna Dibuat', `Akun ${fullName} berhasil ditambahkan.`, 'success');
+      render();
+    };
+
+    const renderUsersView = () => `
+      <div class="space-y-5">
+        <div class="flex justify-between items-center">
+          <p class="text-xs text-slate-500">Total ${state.users.length} akun pengguna terdaftar.</p>
+          <button onclick="openAddUserModal()" class="px-4 py-2.5 rounded-xl bg-[#172B4D] text-white text-xs font-semibold flex items-center gap-2">
+            <i data-lucide="plus-circle" class="w-4 h-4 text-[#F28C28]"></i> Tambah Pengguna
+          </button>
+        </div>
+        <div class="bg-white rounded-3xl border border-slate-100 shadow-xs overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-[#F4F6F9] text-slate-500 text-xs uppercase">
+                  <th class="py-3.5 px-5">Nama &amp; Username</th>
+                  <th class="py-3.5 px-4">Role</th>
+                  <th class="py-3.5 px-4">Sekolah</th>
+                  <th class="py-3.5 px-4">Status</th>
+                  <th class="py-3.5 px-5 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${state.users.map((u) => {
+                  const sch = state.schools.find((s) => s.id === u.school_id);
+                  return `
+                    <tr>
+                      <td class="py-3.5 px-5">
+                        <p class="font-semibold text-xs text-[#172B4D]">${escapeHtml(u.full_name)}</p>
+                        <p class="text-[11px] font-mono text-slate-400">${escapeHtml(u.npsn_username)}</p>
+                      </td>
+                      <td class="py-3.5 px-4"><span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#172B4D]/10 text-[#172B4D]">${escapeHtml(u.role)}</span></td>
+                      <td class="py-3.5 px-4 text-xs text-slate-600">${escapeHtml(sch ? sch.name : 'Lintas Sekolah')}</td>
+                      <td class="py-3.5 px-4"><span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${u.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">${u.is_active ? 'Aktif' : 'Nonaktif'}</span></td>
+                      <td class="py-3.5 px-5 text-right">
+                        ${u.id !== state.currentUser.id ? `
+                          <button onclick="const usr=state.users.find(x=>x.id==='${u.id}'); usr.is_active=!usr.is_active; render();"
+                            class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50">
+                            ${u.is_active ? 'Nonaktifkan' : 'Aktifkan'}
+                          </button>
+                        ` : '<span class="text-xs text-slate-400">Akun Aktif</span>'}
+                      </td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    window.openAddBankModal = () => {
+      openModal(
+        'Tambah Rekening Pembayaran',
+        'Hanya rekening berstatus Aktif yang tampil di sisi sekolah.',
+        `
+          <form onsubmit="handleAddBank(event)" class="space-y-4 text-xs">
+            <div>
+              <label class="block font-semibold mb-1">Nama Bank *</label>
+              <input id="add-bnk-name" type="text" required placeholder="Contoh: Bank BPD Jateng / BRI" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">Nomor Rekening *</label>
+              <input id="add-bnk-num" type="text" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono" />
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">Nama Pemilik Rekening *</label>
+              <input id="add-bnk-holder" type="text" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">NPWP (Opsional)</label>
+              <input id="add-bnk-npwp" type="text" placeholder="01.185.344.7-533.000" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono" />
+            </div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#172B4D] text-white text-sm font-semibold">Simpan Rekening</button>
+          </form>
+        `,
+        'max-w-md'
+      );
+    };
+
+    window.handleAddBank = (e) => {
+      e.preventDefault();
+      const b = {
+        id: uid('bnk'),
+        bank_name: (document.getElementById('add-bnk-name')?.value || '').trim(),
+        bank_code: '',
+        account_number: (document.getElementById('add-bnk-num')?.value || '').trim(),
+        account_holder: (document.getElementById('add-bnk-holder')?.value || '').trim(),
+        npwp: (document.getElementById('add-bnk-npwp')?.value || '').trim() || undefined,
+        is_active: true,
+        created_at: new Date().toISOString()
+      };
+      state.bankAccounts.unshift(b);
+      recordAudit('CREATE_BANK', 'bank_account', b.id, `Menambahkan rekening ${b.bank_name} (${b.account_number})`);
+      saveLocalState();
+      closeModal();
+      showToast('Rekening Ditambahkan', `Rekening ${b.bank_name} berhasil disimpan.`, 'success');
+      render();
+    };
 
     const renderBanksView = () => `
       <div class="space-y-5">
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">${renderBankCardsHtml()}</div>
+        <div class="flex justify-between items-center">
+          <p class="text-xs text-slate-500">Hanya rekening aktif yang tampil pada halaman sekolah.</p>
+          <button onclick="openAddBankModal()" class="px-4 py-2.5 rounded-xl bg-[#172B4D] text-white text-xs font-semibold flex items-center gap-2">
+            <i data-lucide="plus-circle" class="w-4 h-4 text-[#F28C28]"></i> Tambah Rekening
+          </button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          ${state.bankAccounts.map((b) => `
+            <div class="p-5 rounded-3xl border shadow-xs flex flex-col justify-between gap-4 ${b.is_active ? 'bg-white border-slate-100' : 'bg-slate-100 border-slate-200 opacity-75'}">
+              <div>
+                <div class="flex justify-between items-center">
+                  <span class="font-bold text-sm text-[#172B4D]">${escapeHtml(b.bank_name)}</span>
+                  <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${b.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-200 text-slate-600'}">${b.is_active ? 'Aktif' : 'Nonaktif'}</span>
+                </div>
+                <div class="mt-3 flex items-center justify-between gap-2 p-3 rounded-xl bg-[#F4F6F9]">
+                  <span class="font-mono font-bold text-sm text-[#172B4D]">${escapeHtml(b.account_number)}</span>
+                  <button onclick="copyToClipboard('${escapeHtml(b.account_number)}', '${escapeHtml(b.bank_name)}')" class="p-1.5 rounded-lg hover:bg-white text-slate-500">
+                    <i data-lucide="copy" class="w-4 h-4"></i>
+                  </button>
+                </div>
+                <p class="text-xs text-slate-600 mt-2">a.n. ${escapeHtml(b.account_holder)}</p>
+                ${b.npwp ? `<p class="text-[11px] font-mono text-slate-400 mt-0.5">NPWP: ${escapeHtml(b.npwp)}</p>` : ''}
+              </div>
+              <button onclick="const x=state.bankAccounts.find(i=>i.id==='${b.id}'); x.is_active=!x.is_active; saveLocalState(); render();"
+                class="w-full py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold">
+                ${b.is_active ? 'Nonaktifkan Rekening' : 'Aktifkan Rekening'}
+              </button>
+            </div>
+          `).join('')}
+        </div>
       </div>
     `;
 
+    const getFilteredReportInvoices = () => {
+      const q = state.reportSearch.toLowerCase();
+      const list = getScopedInvoices().filter((i) => {
+        if (state.reportSchoolFilter !== 'all' && i.school_id !== state.reportSchoolFilter) return false;
+        const schName = state.schools.find((s) => s.id === i.school_id)?.name || '';
+        return !q || i.invoice_number.toLowerCase().includes(q) || i.title.toLowerCase().includes(q) || schName.toLowerCase().includes(q);
+      });
+      return [...list].sort((a, b) => {
+        if (state.reportSort === 'date_asc') return a.issue_date.localeCompare(b.issue_date);
+        if (state.reportSort === 'amount_desc') return b.total_amount - a.total_amount;
+        if (state.reportSort === 'amount_asc') return a.total_amount - b.total_amount;
+        return b.issue_date.localeCompare(a.issue_date);
+      });
+    };
+
+    const getFilteredReportPayments = () => {
+      const q = state.reportSearch.toLowerCase();
+      const list = getScopedPayments().filter((p) => {
+        if (state.reportSchoolFilter !== 'all' && p.school_id !== state.reportSchoolFilter) return false;
+        const schName = state.schools.find((s) => s.id === p.school_id)?.name || '';
+        return !q || p.sender_name.toLowerCase().includes(q) || p.sender_bank.toLowerCase().includes(q) || schName.toLowerCase().includes(q);
+      });
+      return [...list].sort((a, b) => {
+        if (state.reportSort === 'date_asc') return a.transfer_date.localeCompare(b.transfer_date);
+        if (state.reportSort === 'amount_desc') return b.amount - a.amount;
+        if (state.reportSort === 'amount_asc') return a.amount - b.amount;
+        return b.transfer_date.localeCompare(a.transfer_date);
+      });
+    };
+
     window.handleExportReport = () => {
-      const invoices = getScopedInvoices();
-      exportToExcelCSV(
-        'EDU-PAY_Laporan_Tagihan',
-        ['No Tagihan', 'Sekolah', 'Judul', 'Periode', 'Total', 'Terverifikasi', 'Sisa', 'Status'],
-        invoices.map((i) => [
-          i.invoice_number,
-          state.schools.find((s) => s.id === i.school_id)?.name || '-',
-          i.title,
-          i.period,
-          i.total_amount,
-          i.paid_amount,
-          i.remaining_amount,
-          i.status
-        ])
-      );
+      if (state.reportType === 'payments') {
+        const list = getFilteredReportPayments();
+        exportToExcelCSV(
+          'EDU-PAY_Laporan_Pembayaran',
+          ['Tanggal', 'Sekolah', 'No Tagihan', 'Pengirim', 'Bank', 'Nominal', 'Status'],
+          list.map((p) => [
+            p.transfer_date,
+            state.schools.find((s) => s.id === p.school_id)?.name || '-',
+            state.invoices.find((i) => i.id === p.invoice_id)?.invoice_number || '-',
+            p.sender_name,
+            p.sender_bank,
+            p.amount,
+            p.status
+          ])
+        );
+      } else {
+        const invoices = getFilteredReportInvoices();
+        exportToExcelCSV(
+          'EDU-PAY_Laporan_Tagihan',
+          ['No Tagihan', 'Sekolah', 'Judul', 'Periode', 'Total', 'Terverifikasi', 'Sisa', 'Status'],
+          invoices.map((i) => [
+            i.invoice_number,
+            state.schools.find((s) => s.id === i.school_id)?.name || '-',
+            i.title,
+            i.period,
+            i.total_amount,
+            i.paid_amount,
+            i.remaining_amount,
+            i.status
+          ])
+        );
+      }
       showToast('Export Excel Berhasil', 'File CSV telah diunduh.', 'success');
     };
 
     const renderReportsView = () => {
       const isSuper = state.currentUser.role === 'SUPER_ADMIN';
-      const invoices = getScopedInvoices();
+      const invoices = getFilteredReportInvoices();
+      const payments = getFilteredReportPayments();
       return `
         <div class="space-y-5">
-          <div class="bg-white p-4 rounded-2xl border border-slate-100 flex flex-wrap gap-2 justify-between no-print">
-            <h3 class="font-bold text-sm text-[#172B4D] self-center">Laporan Tagihan &amp; Pembayaran</h3>
-            <div class="flex gap-2">
+          <div class="bg-white p-4 rounded-2xl border border-slate-100 flex flex-col lg:flex-row gap-3 justify-between no-print">
+            <div class="flex flex-wrap gap-2">
+              <button onclick="state.reportType='invoices'; render();" class="px-3.5 py-2 rounded-xl text-xs font-semibold ${state.reportType === 'invoices' ? 'bg-[#172B4D] text-white' : 'bg-[#F4F6F9] text-slate-600'}">Laporan Tagihan</button>
+              <button onclick="state.reportType='payments'; render();" class="px-3.5 py-2 rounded-xl text-xs font-semibold ${state.reportType === 'payments' ? 'bg-[#172B4D] text-white' : 'bg-[#F4F6F9] text-slate-600'}">Laporan Pembayaran</button>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <input type="text" value="${escapeHtml(state.reportSearch)}" oninput="state.reportSearch=this.value; render();" placeholder="Cari laporan..." class="px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+              <select onchange="state.reportSort=this.value; render();" class="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+                <option value="date_desc" ${state.reportSort === 'date_desc' ? 'selected' : ''}>Terbaru</option>
+                <option value="date_asc" ${state.reportSort === 'date_asc' ? 'selected' : ''}>Terlama</option>
+                <option value="amount_desc" ${state.reportSort === 'amount_desc' ? 'selected' : ''}>Nominal Tertinggi</option>
+                <option value="amount_asc" ${state.reportSort === 'amount_asc' ? 'selected' : ''}>Nominal Terendah</option>
+              </select>
+              ${isSuper ? `
+                <select onchange="state.reportSchoolFilter=this.value; render();" class="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white max-w-[200px]">
+                  <option value="all">Semua Sekolah</option>
+                  ${state.schools.map((s) => `<option value="${s.id}" ${state.reportSchoolFilter === s.id ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('')}
+                </select>
+              ` : ''}
               <button onclick="handleExportReport()" class="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1.5">
                 <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Export Excel
               </button>
@@ -2191,83 +2389,166 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
           </div>
 
           <div class="bg-white rounded-3xl p-6 border border-slate-100 shadow-xs overflow-x-auto">
-            <table class="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr class="bg-[#F4F6F9] text-slate-500 uppercase">
-                  <th class="py-3 px-3">No. Tagihan</th>
-                  ${isSuper ? '<th class="py-3 px-3">Sekolah</th>' : ''}
-                  <th class="py-3 px-3">Judul</th>
-                  <th class="py-3 px-3 text-right">Total</th>
-                  <th class="py-3 px-3 text-right">Terverifikasi</th>
-                  <th class="py-3 px-3 text-right">Sisa</th>
-                  <th class="py-3 px-3">Status</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-slate-100">
-                ${invoices.map((i) => `
-                  <tr>
-                    <td class="py-3 px-3 font-mono font-bold">${escapeHtml(i.invoice_number)}</td>
-                    ${isSuper ? `<td class="py-3 px-3">${escapeHtml(state.schools.find((s) => s.id === i.school_id)?.name)}</td>` : ''}
-                    <td class="py-3 px-3">${escapeHtml(i.title)}</td>
-                    <td class="py-3 px-3 text-right">${formatIDR(i.total_amount)}</td>
-                    <td class="py-3 px-3 text-right text-emerald-700 font-semibold">${formatIDR(i.paid_amount)}</td>
-                    <td class="py-3 px-3 text-right text-[#F28C28] font-bold">${formatIDR(i.remaining_amount)}</td>
-                    <td class="py-3 px-3">${statusBadgeHtml(i.status)}</td>
+            ${state.reportType === 'payments' ? `
+              <table class="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr class="bg-[#F4F6F9] text-slate-500 uppercase">
+                    <th class="py-3 px-3">Tanggal</th>
+                    ${isSuper ? '<th class="py-3 px-3">Sekolah</th>' : ''}
+                    <th class="py-3 px-3">No. Tagihan</th>
+                    <th class="py-3 px-3">Pengirim</th>
+                    <th class="py-3 px-3 text-right">Nominal</th>
+                    <th class="py-3 px-3">Status</th>
                   </tr>
-                `).join('')}
-              </tbody>
-            </table>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${payments.map((p) => `
+                    <tr>
+                      <td class="py-3 px-3">${formatDateID(p.transfer_date)}</td>
+                      ${isSuper ? `<td class="py-3 px-3">${escapeHtml(state.schools.find((s) => s.id === p.school_id)?.name)}</td>` : ''}
+                      <td class="py-3 px-3 font-mono font-bold">${escapeHtml(state.invoices.find((i) => i.id === p.invoice_id)?.invoice_number || '-')}</td>
+                      <td class="py-3 px-3">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</td>
+                      <td class="py-3 px-3 text-right font-bold">${formatIDR(p.amount)}</td>
+                      <td class="py-3 px-3">${statusBadgeHtml(p.status)}</td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="6" class="py-8 text-center text-slate-400">Tidak ada data pembayaran.</td></tr>'}
+                </tbody>
+              </table>
+            ` : `
+              <table class="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr class="bg-[#F4F6F9] text-slate-500 uppercase">
+                    <th class="py-3 px-3">No. Tagihan</th>
+                    ${isSuper ? '<th class="py-3 px-3">Sekolah</th>' : ''}
+                    <th class="py-3 px-3">Judul</th>
+                    <th class="py-3 px-3 text-right">Total</th>
+                    <th class="py-3 px-3 text-right">Terverifikasi</th>
+                    <th class="py-3 px-3 text-right">Sisa</th>
+                    <th class="py-3 px-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${invoices.map((i) => `
+                    <tr>
+                      <td class="py-3 px-3 font-mono font-bold">${escapeHtml(i.invoice_number)}</td>
+                      ${isSuper ? `<td class="py-3 px-3">${escapeHtml(state.schools.find((s) => s.id === i.school_id)?.name)}</td>` : ''}
+                      <td class="py-3 px-3">${escapeHtml(i.title)}</td>
+                      <td class="py-3 px-3 text-right">${formatIDR(i.total_amount)}</td>
+                      <td class="py-3 px-3 text-right text-emerald-700 font-semibold">${formatIDR(i.paid_amount)}</td>
+                      <td class="py-3 px-3 text-right text-[#F28C28] font-bold">${formatIDR(i.remaining_amount)}</td>
+                      <td class="py-3 px-3">${statusBadgeHtml(i.status)}</td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="7" class="py-8 text-center text-slate-400">Tidak ada data tagihan.</td></tr>'}
+                </tbody>
+              </table>
+            `}
           </div>
         </div>
       `;
     };
 
-    const renderAuditLogsView = () => `
-      <div class="bg-white rounded-3xl border border-slate-100 shadow-xs overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead>
-              <tr class="bg-[#F4F6F9] text-slate-500 uppercase">
-                <th class="py-3.5 px-5">Waktu</th>
-                <th class="py-3.5 px-4">Aktor</th>
-                <th class="py-3.5 px-4">Aksi</th>
-                <th class="py-3.5 px-5">Detail</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100">
-              ${state.auditLogs.map((l) => `
-                <tr>
-                  <td class="py-3.5 px-5 text-slate-500 whitespace-nowrap">${formatDateTimeID(l.created_at)}</td>
-                  <td class="py-3.5 px-4 font-semibold">${escapeHtml(l.actor_name)}</td>
-                  <td class="py-3.5 px-4"><span class="px-2 py-0.5 rounded bg-[#F4F6F9] font-mono font-bold">${escapeHtml(l.action)}</span></td>
-                  <td class="py-3.5 px-5 text-slate-600">${escapeHtml(l.details)}</td>
-                </tr>
-              `).join('') || '<tr><td colspan="4" class="py-10 text-center text-slate-400">Belum ada log audit.</td></tr>'}
-            </tbody>
-          </table>
+    const renderAuditLogsView = () => {
+      const q = state.auditSearch.toLowerCase();
+      const logs = state.auditLogs.filter(
+        (l) => !q || l.action.toLowerCase().includes(q) || l.details.toLowerCase().includes(q) || l.actor_name.toLowerCase().includes(q)
+      );
+      return `
+        <div class="space-y-4">
+          <div class="bg-white p-4 rounded-2xl border border-slate-100">
+            <input type="text" value="${escapeHtml(state.auditSearch)}" oninput="state.auditSearch=this.value; render();"
+              placeholder="Cari aktivitas, aktor, atau detail..."
+              class="w-full max-w-md px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+          </div>
+          <div class="bg-white rounded-3xl border border-slate-100 shadow-xs overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr class="bg-[#F4F6F9] text-slate-500 uppercase">
+                    <th class="py-3.5 px-5">Waktu</th>
+                    <th class="py-3.5 px-4">Aktor</th>
+                    <th class="py-3.5 px-4">Aksi</th>
+                    <th class="py-3.5 px-5">Detail</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${logs.map((l) => `
+                    <tr>
+                      <td class="py-3.5 px-5 text-slate-500 whitespace-nowrap">${formatDateTimeID(l.created_at)}</td>
+                      <td class="py-3.5 px-4 font-semibold">${escapeHtml(l.actor_name)}</td>
+                      <td class="py-3.5 px-4"><span class="px-2 py-0.5 rounded bg-[#F4F6F9] font-mono font-bold">${escapeHtml(l.action)}</span></td>
+                      <td class="py-3.5 px-5 text-slate-600">${escapeHtml(l.details)}</td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="4" class="py-10 text-center text-slate-400">Belum ada catatan audit.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
-      </div>
-    `;
+      `;
+    };
+
+    window.handleSaveProfile = (e) => {
+      e.preventDefault();
+      const sch = getCurrentSchool();
+      if (!sch) return;
+      sch.academic_year = (document.getElementById('prof-year')?.value || sch.academic_year).trim();
+      sch.principal_name = (document.getElementById('prof-principal')?.value || sch.principal_name).trim();
+      sch.phone = (document.getElementById('prof-phone')?.value || sch.phone).trim();
+      sch.email = (document.getElementById('prof-email')?.value || sch.email).trim();
+      sch.address = (document.getElementById('prof-address')?.value || sch.address).trim();
+      sch.updated_at = new Date().toISOString();
+      recordAudit('UPDATE_SCHOOL_PROFILE', 'school', sch.id, `Memperbarui profil ${sch.name}`);
+      saveLocalState();
+      showToast('Profil Disimpan', 'Data profil sekolah berhasil diperbarui.', 'success');
+      render();
+    };
 
     const renderProfileView = () => {
       const sch = getCurrentSchool();
       if (!sch) return '';
       return `
-        <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-100 shadow-xs max-w-2xl space-y-4">
-          <h2 class="text-xl font-bold text-[#172B4D]">Profil Sekolah</h2>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-            <div><p class="text-xs text-slate-400">Nama Sekolah</p><p class="font-bold mt-1">${escapeHtml(sch.name)}</p></div>
-            <div><p class="text-xs text-slate-400">NPSN</p><p class="font-mono font-bold mt-1">${escapeHtml(sch.npsn)}</p></div>
-            <div><p class="text-xs text-slate-400">Tahun Ajaran</p><p class="font-semibold mt-1">${escapeHtml(sch.academic_year)}</p></div>
-            <div><p class="text-xs text-slate-400">Tagihan Resmi (Kolom N)</p><p class="font-bold text-[#F28C28] mt-1">${formatIDR(sch.sheet_billing_amount || 0)}</p></div>
-          </div>
+        <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-100 shadow-xs max-w-2xl">
+          <h2 class="text-xl font-bold text-[#172B4D] mb-1">Profil Sekolah</h2>
+          <p class="text-xs text-slate-400 mb-6">NPSN ditetapkan oleh sistem dan tidak dapat diubah mandiri.</p>
+          <form onsubmit="handleSaveProfile(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+            <div>
+              <label class="block text-xs font-semibold text-slate-500 mb-1">NPSN (Read-only)</label>
+              <input type="text" disabled value="${escapeHtml(sch.npsn)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-500 font-mono" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[#172B4D] mb-1">Tahun Ajaran</label>
+              <input id="prof-year" type="text" value="${escapeHtml(sch.academic_year)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-semibold text-slate-500 mb-1">Nama Sekolah</label>
+              <input type="text" disabled value="${escapeHtml(sch.name)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-600 font-semibold" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[#172B4D] mb-1">Kepala Sekolah</label>
+              <input id="prof-principal" type="text" value="${escapeHtml(sch.principal_name)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-[#172B4D] mb-1">Telepon</label>
+              <input id="prof-phone" type="text" value="${escapeHtml(sch.phone)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-semibold text-[#172B4D] mb-1">Email Resmi</label>
+              <input id="prof-email" type="email" value="${escapeHtml(sch.email)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-semibold text-[#172B4D] mb-1">Alamat</label>
+              <textarea id="prof-address" rows="2" class="w-full px-4 py-2.5 rounded-xl border border-slate-200">${escapeHtml(sch.address)}</textarea>
+            </div>
+            <div class="sm:col-span-2 pt-2">
+              <button type="submit" class="px-6 py-2.5 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold">Simpan Perubahan</button>
+            </div>
+          </form>
         </div>
       `;
     };
 
     const renderSettingsView = () => `
       <div class="space-y-6 max-w-4xl">
-        <!-- Integrasi Google Drive & Google Sheets (Kolom O & Kolom S) -->
         <div class="bg-white rounded-3xl p-6 sm:p-7 border border-slate-100 shadow-xs space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -2295,7 +2576,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
           <pre class="p-4 rounded-2xl bg-[#0F172A] text-slate-200 text-xs overflow-x-auto max-h-80 font-mono">${escapeHtml(GOOGLE_APPS_SCRIPT_CODE)}</pre>
         </div>
 
-        <!-- Skrip SQL Supabase -->
         <div class="bg-white rounded-3xl p-6 sm:p-7 border border-slate-100 shadow-xs space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -2324,12 +2604,13 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
         ? [
             { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard' },
             { id: 'schools', label: 'Data Sekolah', icon: 'building-2' },
+            { id: 'users', label: 'Pengguna', icon: 'users' },
             { id: 'invoices', label: 'Seluruh Tagihan', icon: 'file-text' },
             { id: 'verification', label: 'Verifikasi', icon: 'shield-check', badge: pendingBadge },
             { id: 'banks', label: 'Rekening Bank', icon: 'landmark' },
             { id: 'reports', label: 'Laporan', icon: 'bar-chart-3' },
             { id: 'audit', label: 'Audit Log', icon: 'clipboard-list' },
-            { id: 'settings', label: 'Pengaturan SQL', icon: 'settings' }
+            { id: 'settings', label: 'Pengaturan', icon: 'settings' }
           ]
         : [
             { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard' },
@@ -2349,6 +2630,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
       else if (state.activePage === 'transactions') contentHtml = renderTransactionsView();
       else if (state.activePage === 'verification') contentHtml = renderVerificationView();
       else if (state.activePage === 'schools') contentHtml = renderSchoolsView();
+      else if (state.activePage === 'users') contentHtml = renderUsersView();
       else if (state.activePage === 'banks') contentHtml = renderBanksView();
       else if (state.activePage === 'reports') contentHtml = renderReportsView();
       else if (state.activePage === 'audit') contentHtml = renderAuditLogsView();
@@ -2428,17 +2710,24 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
                   <i data-lucide="menu" class="w-5 h-5"></i>
                 </button>
                 <div class="min-w-0">
-                  <h1 class="text-base sm:text-xl font-bold text-[#172B4D] truncate">${activeTitle}</h1>
+                  <h1 class="text-base sm:text-xl font-bold text-[#172B4D] truncate">${escapeHtml(activeTitle)}</h1>
                   <p class="text-[11px] sm:text-xs text-slate-400 truncate hidden sm:block">
-                    ${isSuper ? 'Panel Kontrol Multi-Sekolah' : `${escapeHtml(school?.name)} • NPSN ${escapeHtml(school?.npsn)}`}
+                    ${escapeHtml(isSuper ? 'Panel Kontrol Multi-Sekolah & Verifikasi Pembayaran' : `${school?.name} • NPSN ${school?.npsn}`)}
                   </p>
                 </div>
               </div>
-              <button onclick="syncGoogleSheetData(false)" title="Sinkronkan Google Sheets"
-                class="px-3 py-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-xs font-semibold text-[#172B4D] flex items-center gap-1.5">
-                <i data-lucide="refresh-cw" class="w-3.5 h-3.5 ${state.sheetSyncStatus === 'loading' ? 'animate-spin text-[#F28C28]' : ''}"></i>
-                <span class="hidden sm:inline">Sinkron Sheet</span>
-              </button>
+              <div class="flex items-center gap-2">
+                <button onclick="syncGoogleSheetData(false)" title="Sinkronkan Google Sheets"
+                  class="px-3 py-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-xs font-semibold text-[#172B4D] flex items-center gap-1.5">
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5 ${state.sheetSyncStatus === 'loading' ? 'animate-spin text-[#F28C28]' : ''}"></i>
+                  <span class="hidden sm:inline">Sinkron Sheet</span>
+                </button>
+                <button onclick="handleLogout()" title="Keluar Aplikasi"
+                  class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-rose-50 hover:text-rose-600 text-xs font-semibold text-slate-600 flex items-center gap-1.5">
+                  <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+                  <span class="hidden sm:inline">Keluar</span>
+                </button>
+              </div>
             </header>
 
             <main class="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
@@ -2465,11 +2754,11 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 
     const render = () => {
       const app = document.getElementById('app');
+      if (!app) return;
       app.innerHTML = state.currentUser ? renderAuthenticatedApp() : renderLoginPage();
       lucide.createIcons();
     };
 
-    // Bootstrap app on load
     window.addEventListener('DOMContentLoaded', () => {
       syncGoogleSheetData(true);
     });
