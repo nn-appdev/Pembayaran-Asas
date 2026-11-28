@@ -49,6 +49,20 @@
     .animate-fadeIn {
       animation: fadeIn 0.2s ease-out forwards;
     }
+    @keyframes floatSlow {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-8px); }
+    }
+    .animate-float {
+      animation: floatSlow 3.5s ease-in-out infinite;
+    }
+    @keyframes progressSlide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(250%); }
+    }
+    .animate-progress {
+      animation: progressSlide 2.2s ease-in-out infinite;
+    }
   </style>
 </head>
 <body class="min-h-screen bg-[#F4F6F9] text-[#172B4D] antialiased overflow-x-hidden">
@@ -199,6 +213,9 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       reportSearch: '',
       reportSort: 'date_desc',
       auditSearch: '',
+      isWebPublished: true,
+      maintenanceMessage: 'Kami sedang melakukan pembaruan sistem dan sinkronisasi data untuk meningkatkan kualitas layanan EDU-PAY. Mohon tunggu beberapa saat.',
+      maintenanceEta: 'Segera kembali online',
       sheetVerifications: {},
       schools: [],
       users: [],
@@ -239,13 +256,32 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         maximumFractionDigits: 0
       }).format(Number(amount) || 0);
 
+    const formatRibuan = (val) => {
+      const digits = String(val ?? '').replace(/[^\d]/g, '');
+      if (!digits) return '';
+      return digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    };
+
+    const parseRibuan = (val) => Number(String(val ?? '').replace(/[^\d]/g, '')) || 0;
+
+    window.formatAmountInput = (el) => {
+      el.value = formatRibuan(el.value);
+    };
+
     const maskNominal = (amount) => (state.hideNominal ? 'Rp ••••••••' : formatIDR(amount));
+
+    const uid = (prefix) =>
+      `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 7)}`;
 
     const formatDateID = (iso) => {
       if (!iso) return '-';
       const d = new Date(iso);
       if (isNaN(d.getTime())) return iso;
-      return new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }).format(d);
+      return new Intl.DateTimeFormat('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric'
+      }).format(d);
     };
 
     const formatDateTimeID = (iso) => {
@@ -261,9 +297,301 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       }).format(d);
     };
 
-    const uid = (prefix) =>
-      `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const loadLocalState = () => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return null;
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    };
 
+    const saveLocalState = () => {
+      const payload = {
+        isWebPublished: state.isWebPublished,
+        maintenanceMessage: state.maintenanceMessage,
+        maintenanceEta: state.maintenanceEta,
+        sheetVerifications: state.sheetVerifications,
+        payments: state.payments,
+        auditLogs: state.auditLogs.slice(0, 150),
+        notifications: state.notifications.slice(0, 100),
+        bankAccounts: state.bankAccounts
+      };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // Fallback jika kuota localStorage penuh akibat base64 gambar bukti transfer
+        try {
+          const compactPayload = {
+            ...payload,
+            payments: state.payments.map((p) => ({
+              ...p,
+              proof_url:
+                p.proof_url && p.proof_url.length > 60000
+                  ? p.drive_link || ''
+                  : p.proof_url
+            }))
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(compactPayload));
+        } catch {
+          // Ignore storage error gracefully
+        }
+      }
+    };
+
+    const showToast = (title, message, type = 'info') => {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const id = uid('toast');
+      const borderMap = {
+        success: 'border-emerald-500',
+        error: 'border-rose-500',
+        warning: 'border-[#F28C28]',
+        info: 'border-[#172B4D]'
+      };
+      const iconMap = {
+        success: 'check-circle-2',
+        error: 'x-circle',
+        warning: 'alert-circle',
+        info: 'info'
+      };
+      const colorMap = {
+        success: 'text-emerald-500',
+        error: 'text-rose-500',
+        warning: 'text-[#F28C28]',
+        info: 'text-[#172B4D]'
+      };
+      const el = document.createElement('div');
+      el.id = id;
+      el.className = `pointer-events-auto animate-fadeIn bg-white rounded-2xl shadow-xl border border-slate-100 border-l-4 ${borderMap[type] || borderMap.info} p-4 flex items-start gap-3`;
+      el.innerHTML = `
+        <i data-lucide="${iconMap[type] || 'info'}" class="w-5 h-5 shrink-0 mt-0.5 ${colorMap[type] || colorMap.info}"></i>
+        <div class="flex-1 min-w-0">
+          <p class="text-xs font-bold text-[#172B4D]">${escapeHtml(title)}</p>
+          <p class="text-xs text-slate-500 mt-0.5 leading-relaxed">${escapeHtml(message)}</p>
+        </div>
+        <button onclick="document.getElementById('${id}')?.remove()" class="p-1 rounded-lg text-slate-400 hover:text-[#172B4D] hover:bg-slate-100">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      `;
+      container.prepend(el);
+      lucide.createIcons();
+      setTimeout(() => el.remove(), 4500);
+    };
+
+    window.copyToClipboard = (text, label) => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = String(text ?? '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast('Berhasil Disalin', `${label} (${text}) telah disalin.`, 'success');
+      } catch {
+        showToast('Gagal Menyalin', 'Mohon salin teks secara manual.', 'warning');
+      }
+    };
+
+    window.openModal = (title, subtitle, bodyHtml, maxWidth = 'max-w-xl') => {
+      const root = document.getElementById('modal-root');
+      if (!root) return;
+      root.innerHTML = `
+        <div class="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#172B4D]/55 backdrop-blur-xs animate-fadeIn">
+          <div class="fixed inset-0" onclick="closeModal()"></div>
+          <div class="relative z-10 bg-white rounded-3xl shadow-2xl w-full ${maxWidth} max-h-[90vh] flex flex-col overflow-hidden border border-slate-100">
+            <div class="flex items-start justify-between px-6 py-4 border-b border-slate-100">
+              <div class="min-w-0 pr-2">
+                <h3 class="text-base sm:text-lg font-bold text-[#172B4D] truncate">${escapeHtml(title)}</h3>
+                ${subtitle ? `<p class="text-xs text-slate-400 mt-0.5 truncate">${escapeHtml(subtitle)}</p>` : ''}
+              </div>
+              <button onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100 transition shrink-0">
+                <i data-lucide="x" class="w-5 h-5"></i>
+              </button>
+            </div>
+            <div class="p-6 overflow-y-auto">${bodyHtml}</div>
+          </div>
+        </div>
+      `;
+      lucide.createIcons();
+    };
+
+    window.closeModal = () => {
+      const root = document.getElementById('modal-root');
+      if (root) root.innerHTML = '';
+    };
+
+    const logoHtml = (light = false) => `
+      <div class="flex items-center gap-2.5 select-none">
+        <svg width="36" height="36" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
+          <rect width="40" height="40" rx="12" fill="${light ? '#FFFFFF' : '#172B4D'}" />
+          <path d="M11 16.5L20 11.5L29 16.5L20 21.5L11 16.5Z" fill="#F28C28" />
+          <path d="M14 20.5V26.2C14 27.2 16.7 28.5 20 28.5C23.3 28.5 26 27.2 26 26.2V20.5L20 23.8L14 20.5Z" fill="${light ? '#172B4D' : '#FFFFFF'}" />
+          <circle cx="29" cy="23" r="2.2" fill="#F28C28" />
+        </svg>
+        <div class="leading-tight">
+          <span class="font-bold text-lg tracking-tight ${light ? 'text-white' : 'text-[#172B4D]'}">
+            EDU<span class="text-[#F28C28]">-PAY</span>
+          </span>
+          <p class="text-[10px] font-medium tracking-wider uppercase ${light ? 'text-slate-300' : 'text-slate-400'}">
+            Education Billing
+          </p>
+        </div>
+      </div>
+    `;
+
+    const statusBadgeHtml = (status) => {
+      const map = {
+        draft: { label: 'Draft', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+        published: { label: 'Belum Lunas', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+        partial: { label: 'Dibayar Sebagian', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+        paid: { label: 'Lunas', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        archived: { label: 'Arsip', cls: 'bg-slate-200 text-slate-600 border-slate-300' },
+        pending: { label: 'Menunggu Verifikasi', cls: 'bg-orange-50 text-[#D97706] border-orange-200' },
+        verified: { label: 'Terverifikasi', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        rejected: { label: 'Ditolak', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
+      };
+      const cfg = map[status] || { label: status, cls: 'bg-slate-100 text-slate-600 border-slate-200' };
+      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${cfg.cls}">${escapeHtml(cfg.label)}</span>`;
+    };
+
+    const renderBankCardsHtml = () => {
+      const activeBanks = state.bankAccounts.filter((b) => b.is_active);
+      return activeBanks
+        .map(
+          (b) => `
+          <div class="p-4 rounded-2xl bg-gradient-to-br from-[#172B4D] to-[#234072] text-white space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold tracking-wider uppercase text-[#F28C28]">${escapeHtml(b.bank_name)}</span>
+              <span class="text-[10px] px-2 py-0.5 rounded-full bg-white/15 font-semibold">AKTIF</span>
+            </div>
+            <div class="flex items-center justify-between gap-2 pt-0.5">
+              <div>
+                <p class="text-[10px] text-slate-300 uppercase tracking-wider">Nomor Rekening</p>
+                <p class="font-mono text-base sm:text-lg font-extrabold tracking-wide">${escapeHtml(b.account_number)}</p>
+              </div>
+              <button type="button" onclick="copyToClipboard('${escapeHtml(b.account_number)}', '${escapeHtml(b.bank_name)}')"
+                class="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 transition flex items-center gap-1.5 text-xs font-semibold">
+                <i data-lucide="copy" class="w-3.5 h-3.5"></i> Salin
+              </button>
+            </div>
+            <div class="pt-2 border-t border-white/15 space-y-1">
+              <p class="text-xs font-semibold text-white">a.n. ${escapeHtml(b.account_holder)}</p>
+              ${b.npwp ? `
+                <div class="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                  <span class="font-mono">NPWP: ${escapeHtml(b.npwp)}</span>
+                  <button type="button" onclick="copyToClipboard('${escapeHtml(b.npwp)}', 'NPWP')" class="text-[10px] text-[#F28C28] hover:underline font-semibold">Salin NPWP</button>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        `
+        )
+        .join('');
+    };
+
+    const getCurrentSchool = () =>
+      state.currentUser?.school_id
+        ? state.schools.find((s) => s.id === state.currentUser.school_id) || null
+        : null;
+
+    const getScopedInvoices = () => {
+      if (!state.currentUser) return [];
+      if (state.currentUser.role === 'SUPER_ADMIN') return state.invoices;
+      return state.invoices.filter((i) => i.school_id === state.currentUser.school_id);
+    };
+
+    const getScopedPayments = () => {
+      if (!state.currentUser) return [];
+      if (state.currentUser.role === 'SUPER_ADMIN') return state.payments;
+      return state.payments.filter((p) => p.school_id === state.currentUser.school_id);
+    };
+
+    const getScopedNotifications = () => {
+      if (!state.currentUser) return [];
+      if (state.currentUser.role === 'SUPER_ADMIN') {
+        return state.notifications.filter((n) => n.school_id === null || n.target_role === 'SUPER_ADMIN');
+      }
+      return state.notifications.filter((n) => n.school_id === state.currentUser.school_id);
+    };
+
+    const recalculateInvoice = (inv) => {
+      const items = (inv.items || []).map((it) => ({
+        ...it,
+        subtotal: Math.max(0, Number(it.quantity) || 0) * Math.max(0, Number(it.unit_price) || 0)
+      }));
+      const total_amount = items.reduce((sum, it) => sum + it.subtotal, 0);
+      const paid_amount = state.payments
+        .filter((p) => p.invoice_id === inv.id && p.status === 'verified')
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+      const remaining_amount = Math.max(0, total_amount - paid_amount);
+
+      let status = inv.status;
+      if (status !== 'draft' && status !== 'archived') {
+        if (total_amount > 0 && remaining_amount === 0) status = 'paid';
+        else if (paid_amount > 0 && remaining_amount > 0) status = 'partial';
+        else status = 'published';
+      }
+
+      return { ...inv, items, total_amount, paid_amount, remaining_amount, status };
+    };
+
+    const recordAudit = (action, entityType, entityId, details, schoolIdOverride) => {
+      const actor = state.currentUser || {
+        id: 'system',
+        full_name: 'Sistem EDU-PAY',
+        role: 'SUPER_ADMIN',
+        school_id: null
+      };
+      state.auditLogs.unshift({
+        id: uid('log'),
+        school_id: schoolIdOverride !== undefined ? schoolIdOverride : actor.school_id,
+        actor_id: actor.id,
+        actor_name: actor.full_name,
+        actor_role: actor.role,
+        action,
+        entity_type: entityType,
+        entity_id: entityId,
+        details,
+        created_at: new Date().toISOString()
+      });
+    };
+
+    const pushNotification = (schoolId, title, message, type = 'info', targetRole) => {
+      state.notifications.unshift({
+        id: uid('not'),
+        school_id: schoolId,
+        target_role: targetRole,
+        title,
+        message,
+        type,
+        is_read: false,
+        created_at: new Date().toISOString()
+      });
+    };
+
+    const exportToExcelCSV = (filename, headers, rows) => {
+      const escapeCell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const csv =
+        '\uFEFF' +
+        [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))].join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filename}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    };
+
+    // =========================================================================
+    // 4. GOOGLE SHEETS CSV SYNC & DATASET BUILDER
+    // =========================================================================
     const parseCSVText = (text) => {
       const rows = [];
       let row = [];
@@ -315,254 +643,24 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       if (!cleaned || cleaned === '-' || cleaned === '0') return 0;
       cleaned = cleaned.replace(/([.,]00)$/, '');
       const digits = cleaned.replace(/[^\d]/g, '');
-      const n = Number(digits);
-      return Number.isFinite(n) ? n : 0;
-    };
-
-    const statusBadgeHtml = (status) => {
-      const map = {
-        draft: { label: 'Draft', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
-        published: { label: 'Belum Lunas', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
-        partial: { label: 'Dibayar Sebagian', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
-        paid: { label: 'Lunas', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-        archived: { label: 'Arsip', cls: 'bg-slate-200 text-slate-600 border-slate-300' },
-        pending: { label: 'Menunggu Verifikasi', cls: 'bg-orange-50 text-[#D97706] border-orange-200' },
-        verified: { label: 'Terverifikasi', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-        rejected: { label: 'Ditolak', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
-      };
-      const cfg = map[status] || { label: status, cls: 'bg-slate-100 text-slate-600 border-slate-200' };
-      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${cfg.cls}">${escapeHtml(cfg.label)}</span>`;
-    };
-
-    const logoHtml = (light = false) => `
-      <div class="flex items-center gap-2.5 select-none">
-        <svg width="36" height="36" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
-          <rect width="40" height="40" rx="12" fill="${light ? '#FFFFFF' : '#172B4D'}" />
-          <path d="M11 16.5L20 11.5L29 16.5L20 21.5L11 16.5Z" fill="#F28C28" />
-          <path d="M14 20.5V26.2C14 27.2 16.7 28.5 20 28.5C23.3 28.5 26 27.2 26 26.2V20.5L20 23.8L14 20.5Z" fill="${light ? '#172B4D' : '#FFFFFF'}" />
-          <circle cx="29" cy="23" r="2.2" fill="#F28C28" />
-        </svg>
-        <div class="leading-tight">
-          <span class="font-bold text-lg tracking-tight ${light ? 'text-white' : 'text-[#172B4D]'}">
-            EDU<span class="text-[#F28C28]">-PAY</span>
-          </span>
-          <p class="text-[10px] font-medium tracking-wider uppercase ${light ? 'text-slate-300' : 'text-slate-400'}">Education Billing</p>
-        </div>
-      </div>
-    `;
-
-    // =========================================================================
-    // 4. TOAST, MODAL, CLIPBOARD & PERSISTENCE
-    // =========================================================================
-    const showToast = (title, message, type = 'info') => {
-      const container = document.getElementById('toast-container');
-      if (!container) return;
-      const id = uid('toast');
-      const borderMap = {
-        success: 'border-emerald-500',
-        error: 'border-rose-500',
-        warning: 'border-[#F28C28]',
-        info: 'border-[#172B4D]'
-      };
-      const el = document.createElement('div');
-      el.id = id;
-      el.className = `pointer-events-auto bg-white rounded-2xl shadow-xl border border-slate-100 border-l-4 ${borderMap[type] || borderMap.info} p-4 animate-fadeIn`;
-      el.innerHTML = `
-        <div class="flex items-start justify-between gap-2">
-          <div>
-            <p class="text-xs font-bold text-[#172B4D]">${escapeHtml(title)}</p>
-            <p class="text-xs text-slate-500 mt-0.5 leading-relaxed">${escapeHtml(message)}</p>
-          </div>
-          <button onclick="document.getElementById('${id}')?.remove()" class="text-slate-400 hover:text-[#172B4D] text-xs font-bold px-1">✕</button>
-        </div>
-      `;
-      container.prepend(el);
-      setTimeout(() => el.remove(), 4500);
-    };
-
-    window.closeModal = () => {
-      const root = document.getElementById('modal-root');
-      if (root) root.innerHTML = '';
-    };
-
-    const openModal = (title, subtitle, bodyHtml, maxWidth = 'max-w-2xl') => {
-      const root = document.getElementById('modal-root');
-      if (!root) return;
-      root.innerHTML = `
-        <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172B4D]/50 backdrop-blur-xs animate-fadeIn">
-          <div class="bg-white rounded-2xl shadow-2xl w-full ${maxWidth} max-h-[90vh] flex flex-col overflow-hidden border border-slate-100">
-            <div class="flex items-start justify-between px-6 py-4 border-b border-slate-100">
-              <div>
-                <h3 class="text-lg font-bold text-[#172B4D]">${escapeHtml(title)}</h3>
-                ${subtitle ? `<p class="text-xs text-slate-500 mt-0.5">${escapeHtml(subtitle)}</p>` : ''}
-              </div>
-              <button onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100">
-                <i data-lucide="x" class="w-5 h-5"></i>
-              </button>
-            </div>
-            <div class="p-6 overflow-y-auto">${bodyHtml}</div>
-          </div>
-        </div>
-      `;
-      lucide.createIcons();
-    };
-
-    window.copyToClipboard = (text, label = 'Teks') => {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        showToast('Berhasil Disalin', `${label} telah disalin ke clipboard.`, 'success');
-      } catch {
-        showToast('Gagal Menyalin', 'Silakan salin secara manual.', 'warning');
-      }
-    };
-
-    const saveLocalState = () => {
-      const buildPayload = (stripHeavyProofs) =>
-        JSON.stringify({
-          bankAccounts: state.bankAccounts,
-          customInvoices: state.invoices.filter((i) => !i.id.startsWith('inv-sheet-')),
-          payments: stripHeavyProofs
-            ? state.payments.map((p) =>
-                p.proof_url && p.proof_url.startsWith('data:') && p.proof_url.length > 60000
-                  ? { ...p, proof_url: p.drive_link || '' }
-                  : p
-              )
-            : state.payments,
-          sheetVerifications: state.sheetVerifications || {},
-          auditLogs: state.auditLogs.slice(0, 100),
-          notifications: state.notifications.slice(0, 50)
-        });
-
-      try {
-        localStorage.setItem(STORAGE_KEY, buildPayload(false));
-      } catch {
-        // Fallback jika gambar base64 melebihi kuota localStorage agar transaksi tetap tersimpan ke Super Admin
-        try {
-          localStorage.setItem(STORAGE_KEY, buildPayload(true));
-        } catch {
-          // Ignore storage quota errors
-        }
-      }
-    };
-
-    const loadLocalState = () => {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return null;
-        return JSON.parse(raw);
-      } catch {
-        return null;
-      }
-    };
-
-    window.saveGasWebhookUrl = (url) => {
-      const cleaned = String(url || '').trim();
-      state.gasWebhookUrl = cleaned || DEFAULT_GAS_WEBHOOK_URL;
-      localStorage.setItem(GAS_WEBHOOK_KEY, state.gasWebhookUrl);
-      showToast('URL Apps Script Disimpan', 'Integrasi Google Drive & Kolom O/S aktif.', 'success');
-      render();
-    };
-
-    window.testGasConnection = async () => {
-      if (!state.gasWebhookUrl) {
-        showToast('URL Kosong', 'Masukkan URL Web App Apps Script terlebih dahulu.', 'error');
-        return;
-      }
-      try {
-        showToast('Menguji Koneksi', 'Menghubungi Google Apps Script...', 'info');
-        const res = await fetch(state.gasWebhookUrl, { method: 'GET', redirect: 'follow' });
-        const text = await res.text();
-        let data = null;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          throw new Error('Respons bukan JSON. Pastikan Apps Script di-deploy dengan akses "Siapa saja (Anyone)".');
-        }
-        if (data && data.ok) {
-          showToast('Koneksi GAS Berhasil', `Web App siap (GID: ${data.targetGid || 1667318443}).`, 'success');
-        } else {
-          throw new Error(data?.error || 'Apps Script merespons error.');
-        }
-      } catch (err) {
-        showToast('Koneksi GAS Gagal', err.message || 'Periksa kembali izin & deployment Web App.', 'error');
-      }
-    };
-
-    const compressImageDataUrl = (dataUrl, mimeType) =>
-      new Promise((resolve) => {
-        if (!mimeType || !mimeType.startsWith('image/')) {
-          resolve({ base64: String(dataUrl).split(',')[1] || '', mimeType: mimeType || 'application/octet-stream' });
-          return;
-        }
-        const img = new Image();
-        img.onload = () => {
-          const maxDim = 1400;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            if (width > height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.78);
-          resolve({ base64: compressed.split(',')[1] || '', mimeType: 'image/jpeg' });
-        };
-        img.onerror = () => {
-          resolve({ base64: String(dataUrl).split(',')[1] || '', mimeType });
-        };
-        img.src = dataUrl;
-      });
-
-    // =========================================================================
-    // 5. SERVER-SIDE CALCULATION & GOOGLE SHEETS SYNC (KOLOM B, C, N, O, S)
-    // =========================================================================
-    const recalculateInvoice = (inv) => {
-      const items = (inv.items || []).map((it) => ({
-        ...it,
-        subtotal: Math.max(0, Number(it.quantity) || 0) * Math.max(0, Number(it.unit_price) || 0)
-      }));
-      const total_amount = items.reduce((s, it) => s + it.subtotal, 0);
-      const paid_amount = state.payments
-        .filter((p) => p.invoice_id === inv.id && p.status === 'verified')
-        .reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const remaining_amount = Math.max(0, total_amount - paid_amount);
-
-      let status = inv.status;
-      if (status !== 'draft' && status !== 'archived') {
-        if (total_amount > 0 && remaining_amount === 0) status = 'paid';
-        else if (paid_amount > 0 && remaining_amount > 0) status = 'partial';
-        else status = 'published';
-      }
-      return { ...inv, items, total_amount, paid_amount, remaining_amount, status };
+      const num = Number(digits);
+      return Number.isFinite(num) ? num : 0;
     };
 
     const applySchoolDataset = (entries) => {
       const saved = loadLocalState();
-      if (saved?.bankAccounts?.length) state.bankAccounts = saved.bankAccounts;
-      if (saved?.auditLogs?.length) state.auditLogs = saved.auditLogs;
-      if (saved?.notifications?.length) state.notifications = saved.notifications;
-      if (saved?.sheetVerifications) state.sheetVerifications = { ...saved.sheetVerifications, ...state.sheetVerifications };
+      if (saved) {
+        if (saved.sheetVerifications) state.sheetVerifications = saved.sheetVerifications;
+        if (saved.bankAccounts?.length) state.bankAccounts = saved.bankAccounts;
+        if (saved.auditLogs?.length && state.auditLogs.length === 0) state.auditLogs = saved.auditLogs;
+        if (saved.notifications?.length && state.notifications.length === 0) state.notifications = saved.notifications;
+      }
 
       const now = new Date().toISOString();
       state.schools = entries.map((e, idx) => {
         const slug = e.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
         return {
-          id: `sch-sheet-${idx + 1}`,
+          id: `sch-${e.npsn}`,
           npsn: e.npsn,
           name: e.name,
           academic_year: '2026/2027',
@@ -570,11 +668,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           phone: '(0286) 321000',
           email: `bendahara@${slug || `sekolah${idx + 1}`}.sch.id`,
           principal_name: `Kepala Sekolah ${e.name}`,
-          sheet_billing_amount: e.colN || 0,
-          sheet_paid_amount: e.colO || 0,
-          sheet_proof_link: e.colS || '',
-          sheet_status_note: e.colR || '',
-          sheet_transfer_date: e.colU || '',
+          sheet_billing_amount: e.tagihanColN || 0,
+          sheet_paid_amount: e.paidColO || 0,
+          sheet_proof_link: e.proofColS || '',
+          sheet_pay_date: e.dateColU || '',
           is_active: true,
           created_at: now,
           updated_at: now
@@ -586,7 +683,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           id: 'usr-super-1',
           npsn_username: 'SUPER ADMIN',
           email: 'superadmin@edupay.id',
-          full_name: 'Administrator Pusat',
+          full_name: 'Administrator EDU-PAY',
           role: 'SUPER_ADMIN',
           school_id: null,
           is_active: true,
@@ -594,7 +691,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           created_at: now
         },
         ...state.schools.map((sch) => ({
-          id: `usr-${sch.id}-admin`,
+          id: `usr-${sch.id}`,
           npsn_username: sch.name,
           email: sch.email,
           full_name: `Admin ${sch.name}`,
@@ -606,117 +703,87 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         }))
       ];
 
-      // Gabungkan transaksi lokal (dari localStorage & memori) tanpa menghilangkan transaksi yang sedang menunggu verifikasi
-      const mergedLocalMap = new Map();
-      (saved?.payments || [])
-        .filter((p) => !p.id.startsWith('pay-sheet-'))
-        .forEach((p) => mergedLocalMap.set(p.id, p));
-      (state.payments || [])
-        .filter((p) => !p.id.startsWith('pay-sheet-'))
-        .forEach((p) => mergedLocalMap.set(p.id, p));
-      const localPayments = Array.from(mergedLocalMap.values());
+      const localPayments = saved?.payments ? [...saved.payments] : [...state.payments];
+      const mergedPayments = localPayments.filter((p) => !p.is_sheet_sync);
 
-      // Transaksi dari Google Sheets (Kolom O & S) masuk sebagai 'pending' (Menunggu Verifikasi) hingga dicentang Admin
-      const sheetPayments = [];
       state.schools.forEach((sch, idx) => {
-        const sheetPaid = sch.sheet_paid_amount || 0;
-        if (sheetPaid > 0) {
-          const localAccounted = localPayments
-            .filter((p) => p.school_id === sch.id && (p.status === 'verified' || p.status === 'pending'))
-            .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-          const extraSheetPaid = Math.max(0, sheetPaid - localAccounted);
-
-          if (extraSheetPaid > 0) {
-            const sheetKey = `${sch.npsn}:${sheetPaid}`;
-            const savedDecision = state.sheetVerifications?.[sheetKey];
-            const sheetNoteLower = String(sch.sheet_status_note || '').toLowerCase();
-            const isSheetMarkedVerified =
-              savedDecision?.status === 'verified' ||
-              sheetNoteLower.includes('lunas') ||
-              sheetNoteLower.includes('terverifikasi');
-            const status = savedDecision?.status || (isSheetMarkedVerified ? 'verified' : 'pending');
-
-            sheetPayments.push({
+        const invId = `inv-${sch.npsn}`;
+        if ((sch.sheet_paid_amount || 0) > 0) {
+          const hasLocalForSchool = mergedPayments.some(
+            (p) => p.school_id === sch.id && (p.status === 'pending' || p.status === 'verified')
+          );
+          if (!hasLocalForSchool) {
+            const sheetKey = `sheet-${sch.npsn}-${sch.sheet_paid_amount}`;
+            const savedDecision = state.sheetVerifications[sheetKey];
+            const firstLink = (sch.sheet_proof_link || '').split(/\s+/)[0] || '';
+            mergedPayments.push({
               id: `pay-sheet-${idx + 1}`,
               sheet_key: sheetKey,
+              is_sheet_sync: true,
               school_id: sch.id,
-              invoice_id: `inv-sheet-${idx + 1}`,
+              invoice_id: invId,
               bank_account_id: state.bankAccounts[0]?.id || 'bnk-bpd-jateng',
-              amount: extraSheetPaid,
-              transfer_date: sch.sheet_transfer_date || now.slice(0, 10),
+              amount: sch.sheet_paid_amount,
+              transfer_date: sch.sheet_pay_date || new Date().toISOString().slice(0, 10),
               sender_name: `Bendahara ${sch.name}`,
-              sender_bank: 'Transfer Bank (Google Sheets Kolom O)',
-              proof_url: sch.sheet_proof_link || '',
-              drive_link: sch.sheet_proof_link || '',
-              proof_file_name: sch.sheet_proof_link ? 'Bukti Transfer (Kolom S)' : 'Tercatat di Kolom O',
-              proof_file_type: 'link/drive',
-              status,
+              sender_bank: 'Transfer Bank (Sheet)',
+              proof_url: firstLink,
+              drive_link: firstLink,
+              proof_file_name: firstLink ? 'Bukti Transfer (Google Drive)' : 'Tercatat di Spreadsheet',
+              proof_file_type: 'link',
+              status: savedDecision?.status || 'pending',
               rejection_reason: savedDecision?.rejection_reason,
-              verified_by_name: status === 'verified' ? (savedDecision?.verified_by_name || 'Administrator Pusat') : null,
-              verified_at: status === 'verified' ? (savedDecision?.verified_at || now) : null,
-              created_by: `usr-${sch.id}-admin`,
+              verified_by_name: savedDecision?.verified_by_name,
+              verified_at: savedDecision?.verified_at,
+              created_by: `usr-${sch.id}`,
               created_at: now,
               updated_at: now
             });
-
-            // Pastikan Super Admin mendapat pemberitahuan untuk setiap pembayaran sheet yang menunggu verifikasi
-            if (status === 'pending') {
-              const notifId = `not-sheet-${sch.npsn}-${sheetPaid}`;
-              if (!state.notifications.some((n) => n.id === notifId)) {
-                state.notifications.unshift({
-                  id: notifId,
-                  school_id: null,
-                  target_role: 'SUPER_ADMIN',
-                  title: 'Verifikasi Pembayaran Baru',
-                  message: `${sch.name} telah mengirim pembayaran ${formatIDR(extraSheetPaid)} (Kolom O). Menunggu verifikasi Admin.`,
-                  type: 'warning',
-                  is_read: false,
-                  created_at: now
-                });
-              }
-            }
           }
         }
       });
-      state.payments = [...localPayments, ...sheetPayments];
 
-      const sheetInvoices = state.schools.map((sch, idx) => {
-        const amt = sch.sheet_billing_amount || 0;
-        return recalculateInvoice({
-          id: `inv-sheet-${idx + 1}`,
+      state.payments = mergedPayments;
+
+      state.invoices = state.schools.map((sch, idx) => {
+        const amount = sch.sheet_billing_amount || 0;
+        const rawInv = {
+          id: `inv-${sch.npsn}`,
           school_id: sch.id,
           invoice_number: `INV-202611-${String(idx + 1).padStart(4, '0')}`,
           title: `Tagihan Pendidikan ${sch.name}`,
-          category: 'Tagihan Resmi (Kolom N)',
-          description: `Nominal tagihan tersinkronisasi dari Google Sheets (Kolom N) untuk ${sch.name}.`,
+          category: 'Tagihan Resmi',
+          description: `Tagihan pendidikan resmi untuk ${sch.name}.`,
           period: 'November 2026',
           issue_date: '2026-11-01',
           due_date: '2026-11-30',
           items: [
             {
-              id: `itm-sheet-${idx + 1}`,
-              description: 'Total Tagihan Sekolah (Kolom N)',
+              id: `itm-${sch.npsn}`,
+              invoice_id: `inv-${sch.npsn}`,
+              description: 'Total Tagihan Sekolah',
               quantity: 1,
-              unit_price: amt,
-              subtotal: amt
+              unit_price: amount,
+              subtotal: amount
             }
           ],
-          status: amt > 0 ? 'published' : 'paid',
+          total_amount: amount,
+          paid_amount: 0,
+          remaining_amount: amount,
+          status: amount > 0 ? 'published' : 'paid',
           created_by: 'usr-super-1',
           created_at: now,
           updated_at: now
-        });
+        };
+        return recalculateInvoice(rawInv);
       });
-
-      const customInvoices = (saved?.customInvoices || []).map(recalculateInvoice);
-      state.invoices = [...customInvoices, ...sheetInvoices];
     };
 
     window.syncGoogleSheetData = async (silent = false) => {
       state.sheetSyncStatus = 'loading';
       render();
       try {
-        const res = await fetch(GOOGLE_SHEET_CSV_URL, { cache: 'no-store' });
+        const res = await fetch(`${GOOGLE_SHEET_CSV_URL}&t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const csvText = await res.text();
         const rows = parseCSVText(csvText);
@@ -727,328 +794,463 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           const cols = rows[i];
           const colB = (cols[1] || '').trim();
           const colC = (cols[2] || '').trim();
-          const colN = parseRupiahFromSheet(cols[13]);
-          const colO = parseRupiahFromSheet(cols[14]);
-          const colR = (cols[17] || '').trim();
+          const colN = (cols[13] || '').trim();
+          const colO = (cols[14] || '').trim();
           const colS = (cols[18] || '').trim();
           const colU = (cols[20] || '').trim();
 
           if (!colB || !colC) continue;
-          const lb = colB.toLowerCase();
-          const lc = colC.toLowerCase();
-          if (lb === 'npsn' || lb.includes('password') || lc.includes('nama sekolah') || lc === 'username') continue;
-          if (seen.has(lc)) continue;
-          seen.add(lc);
-          entries.push({ npsn: colB, name: colC, colN, colO, colR, colS, colU });
+          const lowerB = colB.toLowerCase();
+          const lowerC = colC.toLowerCase();
+          if (
+            lowerB === 'npsn' ||
+            lowerB.includes('password') ||
+            lowerC.includes('nama sekolah') ||
+            lowerC === 'sekolah' ||
+            lowerC === 'username'
+          ) {
+            continue;
+          }
+          const key = colC.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          entries.push({
+            npsn: colB,
+            name: colC,
+            tagihanColN: parseRupiahFromSheet(colN),
+            paidColO: parseRupiahFromSheet(colO),
+            proofColS: colS,
+            dateColU: colU
+          });
         }
 
-        if (entries.length === 0) throw new Error('Data sekolah tidak ditemukan.');
+        if (entries.length === 0) throw new Error('Data sekolah kosong.');
         applySchoolDataset(entries);
         state.sheetSyncStatus = 'synced';
-        if (!silent) showToast('Sinkronisasi Berhasil', `${entries.length} data sekolah diperbarui dari Google Sheets.`, 'success');
+        if (!silent) {
+          showToast('Sinkronisasi Berhasil', `${entries.length} data sekolah berhasil dimuat dari Google Sheets.`, 'success');
+        }
       } catch {
-        applySchoolDataset(REGISTERED_SCHOOLS_FALLBACK.map((s) => ({ ...s, colN: 0, colO: 0, colS: '' })));
+        if (state.schools.length === 0) {
+          applySchoolDataset(
+            REGISTERED_SCHOOLS_FALLBACK.map((s) => ({
+              npsn: s.npsn,
+              name: s.name,
+              tagihanColN: 0,
+              paidColO: 0,
+              proofColS: '',
+              dateColU: ''
+            }))
+          );
+        }
         state.sheetSyncStatus = 'fallback';
-        if (!silent) showToast('Mode Offline', 'Menggunakan daftar sekolah cadangan.', 'warning');
+        if (!silent) {
+          showToast('Mode Offline / Fallback', 'Gagal menjangkau Google Sheets. Menggunakan data tersimpan.', 'warning');
+        }
+      } finally {
+        render();
       }
-      render();
     };
 
     // =========================================================================
-    // 6. SCOPED DATA, AUDIT, NOTIFICATIONS & AUTH HANDLERS
+    // 5. NAVIGATION, AUTH & WEB ACTIVATION (MAINTENANCE MODE) HANDLERS
     // =========================================================================
-    const getCurrentSchool = () =>
-      state.currentUser?.school_id ? state.schools.find((s) => s.id === state.currentUser.school_id) || null : null;
-
-    const getScopedInvoices = () => {
-      if (!state.currentUser) return [];
-      if (state.currentUser.role === 'SUPER_ADMIN') return state.invoices;
-      return state.invoices.filter((i) => i.school_id === state.currentUser.school_id);
-    };
-
-    const getScopedPayments = () => {
-      if (!state.currentUser) return [];
-      if (state.currentUser.role === 'SUPER_ADMIN') return state.payments;
-      return state.payments.filter((p) => p.school_id === state.currentUser.school_id);
-    };
-
-    const getScopedNotifications = () => {
-      if (!state.currentUser) return [];
-      if (state.currentUser.role === 'SUPER_ADMIN') {
-        return state.notifications.filter((n) => n.school_id === null || n.target_role === 'SUPER_ADMIN');
-      }
-      return state.notifications.filter((n) => n.school_id === state.currentUser.school_id);
-    };
-
-    const recordAudit = (action, entityType, entityId, details, schoolIdOverride) => {
-      if (!state.currentUser) return;
-      state.auditLogs.unshift({
-        id: uid('log'),
-        school_id: schoolIdOverride !== undefined ? schoolIdOverride : state.currentUser.school_id,
-        actor_id: state.currentUser.id,
-        actor_name: state.currentUser.full_name,
-        actor_role: state.currentUser.role,
-        action,
-        entity_type: entityType,
-        entity_id: entityId,
-        details,
-        created_at: new Date().toISOString()
-      });
-    };
-
-    const pushNotification = (schoolId, title, message, type = 'info', targetRole) => {
-      state.notifications.unshift({
-        id: uid('not'),
-        school_id: schoolId,
-        target_role: targetRole,
-        title,
-        message,
-        type,
-        is_read: false,
-        created_at: new Date().toISOString()
-      });
-    };
-
-    const exportToExcelCSV = (filename, headers, rows) => {
-      const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-      const csv = '\uFEFF' + [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${filename}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    };
-
-    window.navigateTo = (page) => {
-      state.activePage = page;
+    window.navigateTo = (pageId) => {
+      state.activePage = pageId;
       state.mobileMenuOpen = false;
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      state.notifOpen = false;
       render();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     };
 
     window.handleLoginSubmit = (e) => {
       e.preventDefault();
       state.loginError = '';
-      const uname = (document.getElementById('login-username')?.value || state.loginUsername || '').trim();
-      const pass = (document.getElementById('login-password')?.value || state.loginPassword || '').trim();
+      const username = (document.getElementById('login-username')?.value || '').trim();
+      const pass = (document.getElementById('login-password')?.value || '').trim();
+      state.loginUsername = username;
+      state.loginPassword = pass;
 
-      if (!uname || !pass) {
+      if (!username || !pass) {
         state.loginError = 'Username dan NPSN wajib diisi.';
         render();
         return;
       }
 
-      const found = state.users.find((u) => u.npsn_username.toLowerCase() === uname.toLowerCase());
+      const found = state.users.find((u) => u.npsn_username.toLowerCase() === username.toLowerCase());
       if (!found) {
-        state.loginError = 'Username tidak ditemukan.';
+        state.loginError = 'Username tidak terdaftar.';
         render();
         return;
       }
       if (!found.is_active) {
-        state.loginError = 'Akun sedang dinonaktifkan oleh Super Admin.';
+        state.loginError = 'Akun Anda sedang dinonaktifkan oleh Super Admin.';
         render();
         return;
       }
       if (found.school_id) {
         const sch = state.schools.find((s) => s.id === found.school_id);
         if (!sch || !sch.is_active) {
-          state.loginError = 'Akun sekolah Anda sedang dinonaktifkan.';
+          state.loginError = 'Akun sekolah ini sedang dinonaktifkan.';
           render();
           return;
         }
       }
       if (found.password_hash_dev !== pass) {
-        state.loginError = 'NPSN yang Anda masukkan tidak sesuai.';
+        state.loginError = found.role === 'SUPER_ADMIN'
+          ? 'Password Super Admin salah.'
+          : 'NPSN tidak sesuai dengan sekolah yang dipilih.';
         render();
         return;
       }
 
       state.currentUser = found;
-      state.activePage = 'dashboard';
       state.loginPassword = '';
+      state.activePage = 'dashboard';
       recordAudit('LOGIN', 'auth', found.id, `Login berhasil sebagai ${found.npsn_username}`);
       saveLocalState();
       showToast('Berhasil Masuk', `Selamat datang, ${found.full_name}`, 'success');
       render();
     };
 
-    window.openForgotModal = () => {
-      openModal(
-        'Pemulihan Akses',
-        'Hubungi Super Admin EDU-PAY atau masukkan email resmi sekolah untuk bantuan pemulihan NPSN/Password.',
-        `
-          <form onsubmit="event.preventDefault(); closeModal(); showToast('Permintaan Terkirim', 'Instruksi pemulihan telah dikirim ke email terdaftar.', 'success');" class="space-y-4">
-            <div>
-              <label class="block text-xs font-semibold mb-1.5">Email Terdaftar</label>
-              <input type="email" required placeholder="bendahara@sekolah.sch.id" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
-            </div>
-            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#F28C28] text-white font-semibold text-sm">Kirim Permintaan</button>
-          </form>
-        `,
-        'max-w-md'
-      );
-    };
-
     window.handleLogout = () => {
       if (state.currentUser) {
-        recordAudit('LOGOUT', 'auth', state.currentUser.id, 'Keluar dari sesi aplikasi');
+        recordAudit('LOGOUT', 'auth', state.currentUser.id, 'Keluar dari sesi EDU-PAY');
         saveLocalState();
       }
       state.currentUser = null;
       state.activePage = 'dashboard';
       state.mobileMenuOpen = false;
-      showToast('Keluar Aplikasi', 'Anda telah keluar dengan aman.', 'info');
+      state.notifOpen = false;
+      showToast('Keluar Sistem', 'Anda telah keluar dari EDU-PAY.', 'info');
       render();
     };
 
-    // =========================================================================
-    // 7. HALAMAN 1: LOGIN VIEW (BERSIH & MINIMALIS)
-    // =========================================================================
-    const renderLoginPage = () => {
-      const schoolOptions = state.schools
-        .map(
-          (s) =>
-            `<option value="${escapeHtml(s.name)}" ${state.loginUsername === s.name ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
-        )
-        .join('');
-
-      return `
-        <div class="min-h-screen bg-[#F4F6F9] flex flex-col justify-center items-center p-4 sm:p-6">
-          <div class="w-full max-w-md bg-white rounded-3xl shadow-xl shadow-slate-200/70 border border-slate-100 overflow-hidden">
-            <div class="bg-[#172B4D] px-7 py-6 text-white relative overflow-hidden">
-              <div class="absolute -top-12 -right-12 w-36 h-36 rounded-full bg-[#F28C28]/20 blur-2xl pointer-events-none"></div>
-              <div class="relative z-10 flex items-center gap-2.5 select-none">
-                <svg width="36" height="36" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
-                  <rect width="40" height="40" rx="12" fill="#FFFFFF" />
-                  <path d="M11 16.5L20 11.5L29 16.5L20 21.5L11 16.5Z" fill="#F28C28" />
-                  <path d="M14 20.5V26.2C14 27.2 16.7 28.5 20 28.5C23.3 28.5 26 27.2 26 26.2V20.5L20 23.8L14 20.5Z" fill="#172B4D" />
-                  <circle cx="29" cy="23" r="2.2" fill="#F28C28" />
-                </svg>
-                <span class="font-bold text-xl tracking-tight text-white">
-                  EDU<span class="text-[#F28C28]">-PAY</span>
-                </span>
-              </div>
+    window.openForgotModal = () => {
+      openModal(
+        'Pemulihan Password / NPSN',
+        'Hubungi Super Admin jika sekolah Anda lupa NPSN atau mengalami kendala akses.',
+        `
+          <div class="space-y-4 text-xs text-slate-600">
+            <div class="p-4 rounded-2xl bg-[#F4F6F9]">
+              <p class="font-bold text-[#172B4D]">Informasi Login Sekolah</p>
+              <p class="mt-1">Username adalah <strong>Nama Sekolah</strong> pada daftar dropdown, dan kolom kedua diisi dengan <strong>8 digit NPSN</strong> resmi sekolah Anda.</p>
             </div>
-
-            <div class="p-7 sm:p-8">
-              <div class="mb-6">
-                <h1 class="text-xl font-bold text-[#172B4D]">Masuk ke Akun Anda</h1>
-              </div>
-
-              ${state.loginError ? `
-                <div class="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5 text-rose-700 text-xs">
-                  <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 mt-0.5"></i>
-                  <span>${escapeHtml(state.loginError)}</span>
-                </div>
-              ` : ''}
-
-              <form onsubmit="handleLoginSubmit(event)" class="space-y-4">
-                <div>
-                  <label class="block text-xs font-semibold text-[#172B4D] uppercase tracking-wider mb-1.5">Username</label>
-                  <div class="relative">
-                    <i data-lucide="school" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-                    <select id="login-username" required onchange="state.loginUsername = this.value"
-                      class="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 bg-[#F4F6F9]/50 text-[#172B4D] text-sm focus:outline-none focus:ring-2 focus:ring-[#172B4D]/20 focus:border-[#172B4D] transition">
-                      <option value="">${state.sheetSyncStatus === 'loading' ? 'Memuat daftar sekolah...' : '-- Pilih Username --'}</option>
-                      <optgroup label="Daftar Sekolah">${schoolOptions}</optgroup>
-                      <optgroup label="Administrator">
-                        <option value="SUPER ADMIN" ${state.loginUsername === 'SUPER ADMIN' ? 'selected' : ''}>SUPER ADMIN</option>
-                      </optgroup>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <div class="flex items-center justify-between mb-1.5">
-                    <label class="block text-xs font-semibold text-[#172B4D] uppercase tracking-wider">NPSN</label>
-                    <button type="button" onclick="openForgotModal()" class="text-xs font-semibold text-[#F28C28] hover:underline">
-                      Lupa Password / NPSN?
-                    </button>
-                  </div>
-                  <div class="relative">
-                    <i data-lucide="key-round" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
-                    <input id="login-password" type="${state.showPassword ? 'text' : 'password'}" required
-                      value="${escapeHtml(state.loginPassword)}"
-                      oninput="state.loginPassword = this.value"
-                      placeholder="Masukkan NPSN"
-                      class="w-full pl-10 pr-11 py-3 rounded-xl border border-slate-200 bg-[#F4F6F9]/50 text-[#172B4D] text-sm focus:outline-none focus:ring-2 focus:ring-[#172B4D]/20 focus:border-[#172B4D] transition" />
-                    <button type="button" onclick="state.showPassword = !state.showPassword; render();"
-                      class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-[#172B4D] p-1">
-                      <i data-lucide="${state.showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
-                    </button>
-                  </div>
-                </div>
-
-                <button type="submit"
-                  class="w-full py-3.5 rounded-xl bg-[#172B4D] hover:bg-[#1f3966] text-white font-semibold text-sm shadow-lg shadow-[#172B4D]/20 transition flex items-center justify-center gap-2">
-                  Masuk <i data-lucide="chevron-right" class="w-4 h-4"></i>
-                </button>
-              </form>
-            </div>
+            <button onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-[#172B4D] text-white font-semibold text-sm">Mengerti</button>
           </div>
+        `,
+        'max-w-md'
+      );
+    };
 
-          <p class="text-[11px] text-slate-400 mt-6 text-center">© 2026 EDU-PAY</p>
-        </div>
-      `;
+    window.toggleWebActivation = (publish) => {
+      state.isWebPublished = Boolean(publish);
+      recordAudit(
+        publish ? 'WEB_PUBLISHED' : 'WEB_MAINTENANCE',
+        'auth',
+        'system-web-activation',
+        publish ? 'Menerbitkan kembali web app EDU-PAY untuk seluruh sekolah.' : 'Mengaktifkan mode Tidak Terbit (Maintenance).'
+      );
+      saveLocalState();
+      showToast(
+        publish ? 'Web Diterbitkan' : 'Mode Maintenance Aktif',
+        publish
+          ? 'Seluruh sekolah kini dapat mengakses halaman login dan layanan EDU-PAY.'
+          : 'Pengunjung dan akun sekolah kini melihat halaman proses maintenance.',
+        publish ? 'success' : 'warning'
+      );
+      render();
+    };
+
+    window.saveMaintenanceSettings = (e) => {
+      e.preventDefault();
+      const msg = (document.getElementById('maint-msg-input')?.value || '').trim();
+      const eta = (document.getElementById('maint-eta-input')?.value || '').trim();
+      if (msg) state.maintenanceMessage = msg;
+      if (eta) state.maintenanceEta = eta;
+      saveLocalState();
+      showToast('Pengaturan Maintenance Disimpan', 'Pesan dan estimasi waktu telah diperbarui.', 'success');
+      render();
+    };
+
+    window.openSuperAdminMaintenanceLogin = () => {
+      openModal(
+        'Akses Khusus Super Admin',
+        'Masuk ke panel kontrol meskipun web sedang dalam mode Maintenance.',
+        `
+          <form onsubmit="handleSuperAdminMaintenanceLogin(event)" class="space-y-4 text-xs">
+            <div>
+              <label class="block font-semibold text-[#172B4D] mb-1">Password Super Admin *</label>
+              <input id="maint-admin-pass" type="password" required placeholder="Masukkan password Super Admin"
+                class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#172B4D]" />
+            </div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold text-sm">
+              Masuk sebagai Super Admin
+            </button>
+          </form>
+        `,
+        'max-w-sm'
+      );
+    };
+
+    window.handleSuperAdminMaintenanceLogin = (e) => {
+      e.preventDefault();
+      const pass = (document.getElementById('maint-admin-pass')?.value || '').trim();
+      const admin = state.users.find((u) => u.role === 'SUPER_ADMIN');
+      if (!admin || admin.password_hash_dev !== pass) {
+        showToast('Akses Ditolak', 'Password Super Admin tidak sesuai.', 'error');
+        return;
+      }
+      state.currentUser = admin;
+      state.activePage = 'dashboard';
+      closeModal();
+      showToast('Berhasil Masuk', 'Selamat datang di panel Super Admin.', 'success');
+      render();
+    };
+
+    window.previewMaintenanceModal = () => {
+      openModal(
+        'Pratinjau Halaman Maintenance',
+        'Tampilan yang dilihat oleh sekolah saat web diset Tidak Terbit.',
+        `<div class="rounded-2xl overflow-hidden border border-slate-200">${renderMaintenanceCardHtml(true)}</div>`,
+        'max-w-2xl'
+      );
     };
 
     // =========================================================================
-    // 8. HALAMAN 2: SCHOOL DASHBOARD & SUPER ADMIN DASHBOARD
+    // 6. IMAGE COMPRESSION & PROOF FILE SELECTION
     // =========================================================================
-    const renderBankCardsHtml = () => {
-      const activeBanks = state.bankAccounts.filter((b) => b.is_active);
-      return activeBanks
-        .map(
-          (bank) => `
-          <div class="p-5 rounded-2xl bg-gradient-to-br from-[#172B4D] to-[#234072] text-white space-y-2.5">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-bold tracking-wider uppercase text-[#F28C28]">${escapeHtml(bank.bank_name)}</span>
-              <span class="text-[10px] px-2 py-0.5 rounded-full bg-white/15 font-semibold">AKTIF</span>
+    const compressImageDataUrl = (dataUrl, mimeType) =>
+      new Promise((resolve) => {
+        if (!mimeType || !mimeType.startsWith('image/')) {
+          const clean = String(dataUrl || '').replace(/^data:[^;]+;base64,/, '');
+          resolve({ base64: clean, mimeType: mimeType || 'application/octet-stream' });
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const maxW = 1280;
+          let w = img.width;
+          let h = img.height;
+          if (w > maxW) {
+            h = Math.round((h * maxW) / w);
+            w = maxW;
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          const outUrl = canvas.toDataURL('image/jpeg', 0.78);
+          resolve({
+            base64: outUrl.replace(/^data:[^;]+;base64,/, ''),
+            mimeType: 'image/jpeg'
+          });
+        };
+        img.onerror = () => {
+          resolve({
+            base64: String(dataUrl || '').replace(/^data:[^;]+;base64,/, ''),
+            mimeType
+          });
+        };
+        img.src = dataUrl;
+      });
+
+    window.handleProofFileSelect = (input) => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'];
+      if (!allowed.includes(file.type)) {
+        showToast('Format Tidak Didukung', 'Gunakan file JPG, JPEG, PNG, atau PDF.', 'error');
+        input.value = '';
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        showToast('Ukuran Terlalu Besar', 'Maksimum ukuran file bukti transfer adalah 5 MB.', 'error');
+        input.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        state.uploadedProof = {
+          url: String(reader.result),
+          name: file.name,
+          type: file.type
+        };
+        render();
+      };
+      reader.readAsDataURL(file);
+    };
+
+    // =========================================================================
+    // 7. MAINTENANCE PAGE & LOGIN PAGE (HALAMAN 1)
+    // =========================================================================
+    const renderMaintenanceCardHtml = (isPreview = false) => `
+      <div class="w-full max-w-xl mx-auto bg-white rounded-3xl shadow-2xl shadow-slate-300/60 border border-slate-100 overflow-hidden">
+        <div class="bg-gradient-to-br from-[#172B4D] via-[#1d3763] to-[#11203b] px-7 py-8 text-white relative overflow-hidden">
+          <div class="absolute -top-16 -right-16 w-48 h-48 rounded-full bg-[#F28C28]/25 blur-3xl pointer-events-none"></div>
+          <div class="absolute -bottom-16 -left-16 w-44 h-44 rounded-full bg-blue-400/15 blur-3xl pointer-events-none"></div>
+          <div class="relative z-10 flex items-center justify-between gap-3 mb-7">
+            ${logoHtml(true)}
+            <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F28C28]/20 border border-[#F28C28]/40 text-[#F28C28] text-[11px] font-bold">
+              <span class="w-2 h-2 rounded-full bg-[#F28C28] animate-pulse"></span> MAINTENANCE
+            </span>
+          </div>
+          <div class="relative z-10 text-center py-2">
+            <div class="w-16 h-16 rounded-2xl bg-white/10 border border-white/15 backdrop-blur-sm mx-auto flex items-center justify-center mb-4 animate-float">
+              <i data-lucide="wrench" class="w-8 h-8 text-[#F28C28]"></i>
             </div>
-            <div class="flex items-center justify-between gap-2 pt-1">
-              <div>
-                <p class="text-[10px] text-slate-300 uppercase tracking-wider">Nomor Rekening</p>
-                <p class="font-mono text-lg font-extrabold tracking-wide">${escapeHtml(bank.account_number)}</p>
+            <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight">Sistem Sedang Dalam Pemeliharaan</h1>
+            <p class="text-xs sm:text-sm text-slate-300 mt-2.5 max-w-md mx-auto leading-relaxed">
+              ${escapeHtml(state.maintenanceMessage)}
+            </p>
+          </div>
+        </div>
+        <div class="p-6 sm:p-8 space-y-5">
+          <div class="space-y-2">
+            <div class="flex items-center justify-between text-xs font-semibold">
+              <span class="text-[#172B4D]">Optimalisasi &amp; Sinkronisasi Layanan</span>
+              <span class="text-[#F28C28]">Sedang Berlangsung</span>
+            </div>
+            <div class="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden">
+              <div class="h-full w-2/5 rounded-full bg-gradient-to-r from-[#172B4D] to-[#F28C28] animate-progress"></div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="p-3.5 rounded-2xl bg-[#F4F6F9] flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-white text-[#172B4D] flex items-center justify-center shadow-xs shrink-0">
+                <i data-lucide="clock" class="w-4 h-4 text-[#F28C28]"></i>
               </div>
-              <button onclick="copyToClipboard('${escapeHtml(bank.account_number)}', 'Nomor rekening ${escapeHtml(bank.bank_name)}')"
-                class="px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 transition flex items-center gap-1.5 text-xs font-semibold">
-                <i data-lucide="copy" class="w-3.5 h-3.5"></i> Salin
+              <div>
+                <p class="text-[10px] text-slate-400 uppercase font-semibold">Estimasi Kembali</p>
+                <p class="font-bold text-[#172B4D]">${escapeHtml(state.maintenanceEta)}</p>
+              </div>
+            </div>
+            <div class="p-3.5 rounded-2xl bg-[#F4F6F9] flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-white text-emerald-600 flex items-center justify-center shadow-xs shrink-0">
+                <i data-lucide="shield-check" class="w-4 h-4"></i>
+              </div>
+              <div>
+                <p class="text-[10px] text-slate-400 uppercase font-semibold">Keamanan Data</p>
+                <p class="font-bold text-[#172B4D]">Data Sekolah Tetap Aman</p>
+              </div>
+            </div>
+          </div>
+
+          ${!isPreview ? `
+            <div class="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <button onclick="window.location.reload()" class="px-4 py-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-xs font-semibold text-[#172B4D] flex items-center gap-1.5">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Muat Ulang
+              </button>
+              <button onclick="openSuperAdminMaintenanceLogin()" class="text-xs font-semibold text-slate-400 hover:text-[#172B4D] flex items-center gap-1">
+                <i data-lucide="lock" class="w-3.5 h-3.5"></i> Akses Super Admin
               </button>
             </div>
-            <div class="pt-2 border-t border-white/15 space-y-1">
-              <p class="text-xs font-semibold text-white">a.n. ${escapeHtml(bank.account_holder)}</p>
-              ${bank.npwp ? `
-                <div class="flex items-center justify-between gap-2 text-[11px] text-slate-300">
-                  <span class="font-mono">NPWP: ${escapeHtml(bank.npwp)}</span>
-                  <button onclick="copyToClipboard('${escapeHtml(bank.npwp)}', 'Nomor NPWP')" class="text-[10px] text-[#F28C28] hover:underline font-semibold">
-                    Salin NPWP
+          ` : ''}
+        </div>
+      </div>
+    `;
+
+    const renderMaintenancePage = () => `
+      <div class="min-h-screen bg-[#F4F6F9] flex flex-col items-center justify-center p-4 sm:p-6">
+        ${renderMaintenanceCardHtml(false)}
+        <p class="text-[11px] text-slate-400 mt-6 text-center">© 2026 EDU-PAY • Education Payment Management System</p>
+      </div>
+    `;
+
+    const renderLoginPage = () => `
+      <div class="min-h-screen bg-[#F4F6F9] flex flex-col justify-center items-center p-4 sm:p-6">
+        <div class="w-full max-w-md bg-white rounded-3xl shadow-xl shadow-slate-200/70 border border-slate-100 overflow-hidden">
+          <div class="bg-[#172B4D] px-7 py-6 text-white relative overflow-hidden">
+            <div class="absolute -top-12 -right-12 w-36 h-36 rounded-full bg-[#F28C28]/20 blur-2xl pointer-events-none"></div>
+            <div class="relative z-10">${logoHtml(true)}</div>
+          </div>
+
+          <div class="p-7 sm:p-8">
+            <div class="mb-6 flex items-center justify-between gap-2">
+              <h1 class="text-xl font-bold text-[#172B4D]">Masuk ke Akun Anda</h1>
+              <button type="button" onclick="syncGoogleSheetData(false)" title="Sinkronkan ulang daftar sekolah"
+                class="p-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-[#172B4D] transition shrink-0">
+                <i data-lucide="refresh-cw" class="w-4 h-4 ${state.sheetSyncStatus === 'loading' ? 'animate-spin text-[#F28C28]' : ''}"></i>
+              </button>
+            </div>
+
+            ${state.loginError ? `
+              <div class="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5 text-rose-700 text-xs">
+                <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 mt-0.5"></i>
+                <span>${escapeHtml(state.loginError)}</span>
+              </div>
+            ` : ''}
+
+            <form onsubmit="handleLoginSubmit(event)" class="space-y-4">
+              <div>
+                <label class="block text-xs font-semibold text-[#172B4D] uppercase tracking-wider mb-1.5">Username</label>
+                <div class="relative">
+                  <i data-lucide="school" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                  <select id="login-username" required
+                    onchange="state.loginUsername=this.value;"
+                    class="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-200 bg-[#F4F6F9]/50 text-[#172B4D] text-sm focus:outline-none focus:ring-2 focus:ring-[#172B4D]/20 focus:border-[#172B4D] transition">
+                    <option value="">${state.sheetSyncStatus === 'loading' ? 'Memuat daftar sekolah...' : '-- Pilih Sekolah / Username --'}</option>
+                    <optgroup label="Daftar Sekolah">
+                      ${state.schools.map((sch) => `
+                        <option value="${escapeHtml(sch.name)}" ${state.loginUsername === sch.name ? 'selected' : ''}>${escapeHtml(sch.name)}</option>
+                      `).join('')}
+                    </optgroup>
+                    <optgroup label="Administrator">
+                      <option value="SUPER ADMIN" ${state.loginUsername === 'SUPER ADMIN' ? 'selected' : ''}>SUPER ADMIN</option>
+                    </optgroup>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <div class="flex items-center justify-between mb-1.5">
+                  <label class="block text-xs font-semibold text-[#172B4D] uppercase tracking-wider">NPSN</label>
+                  <button type="button" onclick="openForgotModal()" class="text-xs font-semibold text-[#F28C28] hover:underline">Lupa Password / NPSN?</button>
+                </div>
+                <div class="relative">
+                  <i data-lucide="key-round" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+                  <input id="login-password" type="${state.showPassword ? 'text' : 'password'}" required
+                    value="${escapeHtml(state.loginPassword)}"
+                    oninput="state.loginPassword=this.value;"
+                    placeholder="Masukkan NPSN Anda"
+                    autocomplete="current-password"
+                    class="w-full pl-10 pr-11 py-3 rounded-xl border border-slate-200 bg-[#F4F6F9]/50 text-[#172B4D] text-sm focus:outline-none focus:ring-2 focus:ring-[#172B4D]/20 focus:border-[#172B4D] transition" />
+                  <button type="button" onclick="state.showPassword=!state.showPassword; render();"
+                    class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-[#172B4D] p-1">
+                    <i data-lucide="${state.showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
                   </button>
                 </div>
-              ` : ''}
-            </div>
-          </div>
-        `
-        )
-        .join('');
-    };
+              </div>
 
+              <button type="submit"
+                class="w-full py-3.5 rounded-xl bg-[#172B4D] hover:bg-[#1f3966] text-white font-semibold text-sm shadow-lg shadow-[#172B4D]/20 transition flex items-center justify-center gap-2">
+                Masuk <i data-lucide="chevron-right" class="w-4 h-4"></i>
+              </button>
+            </form>
+          </div>
+        </div>
+        <p class="text-[11px] text-slate-400 mt-6 text-center">© 2026 EDU-PAY • Sistem Pembayaran Pendidikan Multi-Sekolah</p>
+      </div>
+    `;
+
+    // =========================================================================
+    // 8. SCHOOL & SUPER ADMIN DASHBOARDS
+    // =========================================================================
     const renderSchoolDashboard = () => {
       const school = getCurrentSchool();
+      if (!school) return '';
       const invoices = getScopedInvoices();
       const payments = getScopedPayments();
-      const notifications = getScopedNotifications();
+      const notifs = getScopedNotifications();
       const activeInvoices = invoices.filter((i) => i.status !== 'draft' && i.status !== 'archived');
-
       const totalTagihan = activeInvoices.reduce((s, i) => s + i.total_amount, 0);
       const totalTerverifikasi = activeInvoices.reduce((s, i) => s + i.paid_amount, 0);
       const sisaTagihan = activeInvoices.reduce((s, i) => s + i.remaining_amount, 0);
-      const pendingList = payments.filter((p) => p.status === 'pending');
-      const menungguVerifikasi = pendingList.reduce((s, p) => s + p.amount, 0);
-      const displayColN = school?.sheet_billing_amount !== undefined ? school.sheet_billing_amount : totalTagihan;
+      const pendingPayments = payments.filter((p) => p.status === 'pending');
+      const menungguVerifikasi = pendingPayments.reduce((s, p) => s + p.amount, 0);
 
       return `
         <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
@@ -1056,44 +1258,38 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             <div class="bg-white rounded-3xl p-6 sm:p-7 shadow-xs border border-slate-100">
               <div class="flex flex-wrap items-start justify-between gap-4">
                 <div>
-                  <p class="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Sisa Tagihan Aktif • ${escapeHtml(school?.name)}
-                  </p>
+                  <p class="text-xs font-bold uppercase tracking-wider text-slate-400">Sisa Tagihan Aktif • ${escapeHtml(school.name)}</p>
                   <div class="flex items-center gap-3 mt-2">
                     <h2 class="text-3xl sm:text-4xl font-extrabold text-[#172B4D] tracking-tight">${maskNominal(sisaTagihan)}</h2>
-                    <button onclick="state.hideNominal = !state.hideNominal; render();"
-                      class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100 transition">
+                    <button onclick="state.hideNominal=!state.hideNominal; render();" class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100">
                       <i data-lucide="${state.hideNominal ? 'eye' : 'eye-off'}" class="w-5 h-5"></i>
                     </button>
                   </div>
                   <p class="text-xs text-slate-500 mt-2">
-                    NPSN <span class="font-semibold text-[#172B4D]">${escapeHtml(school?.npsn)}</span> • Tahun Ajaran
-                    <span class="font-semibold text-[#172B4D]">${escapeHtml(school?.academic_year)}</span>
+                    NPSN <strong class="text-[#172B4D]">${escapeHtml(school.npsn)}</strong> • Tahun Ajaran <strong class="text-[#172B4D]">${escapeHtml(school.academic_year)}</strong>
                   </p>
                 </div>
-                <div class="flex flex-wrap gap-2">
-                  <button onclick="navigateTo('payment')"
-                    class="px-4 py-2.5 rounded-xl bg-[#F28C28] hover:bg-[#df7c1a] text-white text-xs font-semibold shadow-sm flex items-center gap-2 transition">
-                    <i data-lucide="upload" class="w-4 h-4"></i> Bayar Tagihan
-                  </button>
-                </div>
+                <button onclick="navigateTo('payment')"
+                  class="px-4 py-2.5 rounded-xl bg-[#F28C28] hover:bg-[#df7c1a] text-white text-xs font-semibold shadow-sm flex items-center gap-2 transition">
+                  <i data-lucide="upload" class="w-4 h-4"></i> Bayar Tagihan
+                </button>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-6 pt-6 border-t border-slate-100">
                 <div class="p-4 rounded-2xl bg-[#F4F6F9]">
                   <p class="text-xs text-slate-500 font-medium">Total Tagihan (Kolom N)</p>
-                  <p class="text-lg font-bold text-[#172B4D] mt-1">${maskNominal(displayColN)}</p>
+                  <p class="text-lg font-bold text-[#172B4D] mt-1">${maskNominal(school.sheet_billing_amount !== undefined ? school.sheet_billing_amount : totalTagihan)}</p>
                   <p class="text-[11px] text-slate-400 mt-0.5">${activeInvoices.length} tagihan aktif</p>
                 </div>
                 <div class="p-4 rounded-2xl bg-emerald-50/70">
-                  <p class="text-xs text-emerald-700 font-medium">Terverifikasi (Kolom O)</p>
+                  <p class="text-xs text-emerald-700 font-medium">Terverifikasi</p>
                   <p class="text-lg font-bold text-emerald-700 mt-1">${maskNominal(totalTerverifikasi)}</p>
                   <p class="text-[11px] text-emerald-600 mt-0.5">Pembayaran sah</p>
                 </div>
                 <div class="p-4 rounded-2xl bg-orange-50/70">
                   <p class="text-xs text-[#D97706] font-medium">Menunggu Verifikasi</p>
                   <p class="text-lg font-bold text-[#D97706] mt-1">${maskNominal(menungguVerifikasi)}</p>
-                  <p class="text-[11px] text-amber-600 mt-0.5">${pendingList.length} transaksi diproses</p>
+                  <p class="text-[11px] text-amber-600 mt-0.5">${pendingPayments.length} transaksi diproses</p>
                 </div>
               </div>
             </div>
@@ -1104,9 +1300,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   <h3 class="font-bold text-[#172B4D] text-base">Tagihan Terbaru</h3>
                   <p class="text-xs text-slate-400">Daftar tagihan pendidikan sekolah Anda</p>
                 </div>
-                <button onclick="navigateTo('invoices')" class="text-xs font-semibold text-[#F28C28] hover:underline flex items-center gap-1">
-                  Lihat Semua <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
-                </button>
+                <button onclick="navigateTo('invoices')" class="text-xs font-semibold text-[#F28C28] hover:underline">Lihat Semua →</button>
               </div>
               <div class="space-y-3">
                 ${invoices.slice(0, 4).map((inv) => `
@@ -1117,21 +1311,20 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                         ${statusBadgeHtml(inv.status)}
                       </div>
                       <p class="font-semibold text-sm text-[#172B4D] mt-1 truncate">${escapeHtml(inv.title)}</p>
-                      <p class="text-xs text-slate-500 mt-0.5">Tenggat: ${formatDateID(inv.due_date)} • Sisa: <span class="font-semibold text-[#172B4D]">${maskNominal(inv.remaining_amount)}</span></p>
+                      <p class="text-xs text-slate-500 mt-0.5">Tenggat: ${formatDateID(inv.due_date)} • Sisa: <strong>${maskNominal(inv.remaining_amount)}</strong></p>
                     </div>
                     <div class="flex items-center justify-between sm:justify-end gap-3">
                       <div class="text-left sm:text-right">
                         <p class="text-xs text-slate-400">Total</p>
                         <p class="font-bold text-sm text-[#172B4D]">${maskNominal(inv.total_amount)}</p>
                       </div>
-                      ${inv.status === 'published' || inv.status === 'partial' ? `
-                        <button onclick="startPaymentForInvoice('${inv.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223c69] text-white text-xs font-semibold transition shrink-0">
-                          Bayar
-                        </button>
+                      ${(inv.status === 'published' || inv.status === 'partial') ? `
+                        <button onclick="state.preselectedInvoiceId='${inv.id}'; state.resubmitPaymentId=null; navigateTo('payment');"
+                          class="px-3.5 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223c69] text-white text-xs font-semibold">Bayar</button>
                       ` : ''}
                     </div>
                   </div>
-                `).join('') || '<p class="text-sm text-slate-400 text-center py-6">Belum ada tagihan tercatat.</p>'}
+                `).join('') || '<p class="text-sm text-slate-400 py-6 text-center">Belum ada tagihan.</p>'}
               </div>
             </div>
 
@@ -1151,11 +1344,11 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                       </div>
                       <div class="text-right shrink-0">
                         <p class="font-bold text-sm text-[#172B4D]">${maskNominal(p.amount)}</p>
-                        ${statusBadgeHtml(p.status)}
+                        <div class="mt-0.5">${statusBadgeHtml(p.status)}</div>
                       </div>
                     </div>
                   `;
-                }).join('') || '<p class="text-sm text-slate-400 text-center py-6">Belum ada riwayat pembayaran.</p>'}
+                }).join('') || '<p class="text-sm text-slate-400 py-6 text-center">Belum ada riwayat transaksi.</p>'}
               </div>
             </div>
           </div>
@@ -1165,7 +1358,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <div class="flex items-center justify-between mb-4">
                 <div>
                   <h3 class="font-bold text-[#172B4D] text-base">Bayar Tagihan ke Rekening</h3>
-                  <p class="text-xs text-slate-400">Transfer pembayaran ke nomor rekening resmi berikut</p>
+                  <p class="text-xs text-slate-400">Transfer ke rekening resmi berikut</p>
                 </div>
                 <i data-lucide="landmark" class="w-5 h-5 text-[#F28C28]"></i>
               </div>
@@ -1175,13 +1368,13 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             <div class="bg-white rounded-3xl p-6 shadow-xs border border-slate-100">
               <h3 class="font-bold text-[#172B4D] text-base mb-4">Notifikasi Terbaru</h3>
               <div class="space-y-3">
-                ${notifications.slice(0, 4).map((n) => `
-                  <div class="p-3.5 rounded-2xl bg-[#F4F6F9] border border-slate-100">
+                ${notifs.slice(0, 4).map((n) => `
+                  <div class="p-3.5 rounded-2xl bg-[#F4F6F9] border border-slate-100 text-xs">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="text-xs font-bold text-[#172B4D]">${escapeHtml(n.title)}</span>
+                      <span class="font-bold text-[#172B4D]">${escapeHtml(n.title)}</span>
                       <span class="text-[10px] text-slate-400">${formatDateID(n.created_at)}</span>
                     </div>
-                    <p class="text-xs text-slate-600 mt-1 leading-relaxed">${escapeHtml(n.message)}</p>
+                    <p class="text-slate-600 mt-1 leading-relaxed">${escapeHtml(n.message)}</p>
                   </div>
                 `).join('') || '<p class="text-xs text-slate-400 text-center py-4">Belum ada pemberitahuan.</p>'}
               </div>
@@ -1193,39 +1386,61 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
     const renderSuperAdminDashboard = () => {
       const activeSchools = state.schools.filter((s) => s.is_active).length;
-      const totalNominal = state.invoices
+      const totalTagihan = state.invoices
         .filter((i) => i.status !== 'draft' && i.status !== 'archived')
         .reduce((s, i) => s + i.total_amount, 0);
-      const totalVerified = state.payments.filter((p) => p.status === 'verified').reduce((s, p) => s + p.amount, 0);
-      const pendingCount = state.payments.filter((p) => p.status === 'pending').length;
-      const rejectedCount = state.payments.filter((p) => p.status === 'rejected').length;
-
-      const chartRows = state.schools
-        .map((sch) => {
-          const sInv = state.invoices.filter((i) => i.school_id === sch.id && i.status !== 'draft');
-          return {
-            name: sch.name,
-            total: sInv.reduce((a, b) => a + b.total_amount, 0),
-            paid: sInv.reduce((a, b) => a + b.paid_amount, 0)
-          };
-        })
-        .sort((a, b) => b.total - a.total)
-        .slice(0, 8);
-      const maxVal = Math.max(1, ...chartRows.map((r) => r.total));
+      const totalTerverifikasi = state.payments
+        .filter((p) => p.status === 'verified')
+        .reduce((s, p) => s + p.amount, 0);
+      const totalMenunggu = state.payments.filter((p) => p.status === 'pending').length;
+      const totalDitolak = state.payments.filter((p) => p.status === 'rejected').length;
 
       return `
         <div class="space-y-6">
+          <!-- Web Activation Control Bar -->
+          <div class="bg-white rounded-3xl p-5 border border-slate-100 shadow-xs flex flex-wrap items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+              <div class="w-11 h-11 rounded-2xl flex items-center justify-center ${state.isWebPublished ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}">
+                <i data-lucide="${state.isWebPublished ? 'globe' : 'wrench'}" class="w-5 h-5"></i>
+              </div>
+              <div>
+                <div class="flex items-center gap-2">
+                  <h3 class="font-bold text-sm text-[#172B4D]">Status Publikasi Web</h3>
+                  <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${state.isWebPublished ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">
+                    ${state.isWebPublished ? 'TERBIT (ONLINE)' : 'TIDAK TERBIT (MAINTENANCE)'}
+                  </span>
+                </div>
+                <p class="text-xs text-slate-400 mt-0.5">Kontrol akses halaman sekolah secara instan.</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button onclick="previewMaintenanceModal()" class="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-[#172B4D] flex items-center gap-1.5">
+                <i data-lucide="eye" class="w-3.5 h-3.5"></i> Pratinjau
+              </button>
+              ${state.isWebPublished ? `
+                <button onclick="toggleWebActivation(false)" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <i data-lucide="power-off" class="w-3.5 h-3.5"></i> Tidak Terbit
+                </button>
+              ` : `
+                <button onclick="toggleWebActivation(true)" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i> Terbitkan Web
+                </button>
+              `}
+            </div>
+          </div>
+
           <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             <div class="bg-[#172B4D] text-white p-5 rounded-3xl shadow-sm">
               <div class="flex items-center justify-between">
                 <span class="text-xs text-slate-300 font-medium">Pembayaran Terverifikasi</span>
-                <button onclick="state.hideNominal = !state.hideNominal; render();" class="text-slate-300 hover:text-white">
+                <button onclick="state.hideNominal=!state.hideNominal; render();" class="text-slate-300 hover:text-white">
                   <i data-lucide="${state.hideNominal ? 'eye' : 'eye-off'}" class="w-4 h-4"></i>
                 </button>
               </div>
-              <p class="text-2xl font-extrabold mt-2">${maskNominal(totalVerified)}</p>
-              <p class="text-[11px] text-emerald-300 mt-1">Dari total tagihan ${maskNominal(totalNominal)}</p>
+              <p class="text-2xl font-extrabold mt-2">${maskNominal(totalTerverifikasi)}</p>
+              <p class="text-[11px] text-emerald-300 mt-1">Dari total ${maskNominal(totalTagihan)}</p>
             </div>
+
             <div class="bg-white p-5 rounded-3xl border border-slate-100 shadow-xs">
               <div class="flex items-center justify-between">
                 <span class="text-xs text-slate-500 font-medium">Sekolah Terdaftar</span>
@@ -1234,46 +1449,50 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <p class="text-2xl font-extrabold mt-2 text-[#172B4D]">${state.schools.length}</p>
               <p class="text-[11px] text-emerald-600 mt-1">${activeSchools} sekolah aktif</p>
             </div>
+
             <div onclick="navigateTo('verification')" class="bg-white p-5 rounded-3xl border border-orange-200 shadow-xs cursor-pointer hover:border-[#F28C28] transition">
               <div class="flex items-center justify-between">
                 <span class="text-xs text-[#D97706] font-semibold">Menunggu Verifikasi</span>
                 <i data-lucide="clock" class="w-4 h-4 text-[#F28C28]"></i>
               </div>
-              <p class="text-2xl font-extrabold mt-2 text-[#F28C28]">${pendingCount}</p>
-              <p class="text-[11px] text-slate-400 mt-1">Klik untuk verifikasi →</p>
+              <p class="text-2xl font-extrabold mt-2 text-[#F28C28]">${totalMenunggu}</p>
+              <p class="text-[11px] text-slate-400 mt-1">Klik untuk verifikasi sekarang →</p>
             </div>
+
             <div class="bg-white p-5 rounded-3xl border border-slate-100 shadow-xs">
               <div class="flex items-center justify-between">
                 <span class="text-xs text-slate-500 font-medium">Total Tagihan &amp; Ditolak</span>
                 <i data-lucide="file-text" class="w-4 h-4 text-slate-400"></i>
               </div>
               <p class="text-2xl font-extrabold mt-2 text-[#172B4D]">${state.invoices.length}</p>
-              <p class="text-[11px] text-rose-500 mt-1">${rejectedCount} transaksi ditolak</p>
+              <p class="text-[11px] text-rose-500 mt-1">${totalDitolak} transaksi ditolak</p>
             </div>
           </div>
 
           <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
             <div class="xl:col-span-2 bg-white p-6 rounded-3xl border border-slate-100 shadow-xs">
-              <h3 class="font-bold text-[#172B4D] text-base mb-1">Ringkasan Tagihan vs Realisasi (Top 8 Sekolah)</h3>
-              <p class="text-xs text-slate-400 mb-5">Perbandingan total tagihan Kolom N dengan pembayaran terverifikasi</p>
-              <div class="space-y-3.5">
-                ${chartRows.map((r) => {
-                  const pctTotal = Math.round((r.total / maxVal) * 100);
-                  const pctPaid = r.total > 0 ? Math.round((r.paid / r.total) * 100) : 0;
-                  return `
-                    <div>
-                      <div class="flex justify-between text-xs mb-1">
-                        <span class="font-semibold text-[#172B4D] truncate pr-2">${escapeHtml(r.name)}</span>
-                        <span class="text-slate-500 shrink-0">${formatIDR(r.paid)} / <strong class="text-[#172B4D]">${formatIDR(r.total)}</strong> (${pctPaid}%)</span>
-                      </div>
-                      <div class="w-full h-3 rounded-full bg-slate-100 overflow-hidden">
-                        <div class="h-full bg-[#172B4D]/20 rounded-full relative" style="width:${Math.max(4, pctTotal)}%">
-                          <div class="h-full bg-[#F28C28] rounded-full" style="width:${pctPaid}%"></div>
+              <h3 class="font-bold text-[#172B4D] text-base mb-1">Progres Realisasi Pembayaran Sekolah</h3>
+              <p class="text-xs text-slate-400 mb-5">Ringkasan 10 sekolah dengan tagihan terbesar</p>
+              <div class="space-y-3">
+                ${state.invoices
+                  .slice()
+                  .sort((a, b) => b.total_amount - a.total_amount)
+                  .slice(0, 8)
+                  .map((inv) => {
+                    const sch = state.schools.find((s) => s.id === inv.school_id);
+                    const pct = inv.total_amount > 0 ? Math.min(100, Math.round((inv.paid_amount / inv.total_amount) * 100)) : 100;
+                    return `
+                      <div class="space-y-1">
+                        <div class="flex justify-between text-xs">
+                          <span class="font-semibold text-[#172B4D] truncate pr-2">${escapeHtml(sch?.name || inv.title)}</span>
+                          <span class="text-slate-500 shrink-0">${maskNominal(inv.paid_amount)} / <strong>${maskNominal(inv.total_amount)}</strong> (${pct}%)</span>
+                        </div>
+                        <div class="h-2 rounded-full bg-slate-100 overflow-hidden">
+                          <div class="h-full rounded-full ${pct >= 100 ? 'bg-emerald-500' : 'bg-[#F28C28]'}" style="width:${pct}%"></div>
                         </div>
                       </div>
-                    </div>
-                  `;
-                }).join('')}
+                    `;
+                  }).join('')}
               </div>
             </div>
 
@@ -1283,15 +1502,15 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 <button onclick="navigateTo('audit')" class="text-xs font-semibold text-[#F28C28] hover:underline">Audit Log</button>
               </div>
               <div class="space-y-3">
-                ${state.auditLogs.slice(0, 6).map((l) => `
+                ${state.auditLogs.slice(0, 6).map((log) => `
                   <div class="p-3 rounded-2xl bg-[#F4F6F9] text-xs">
-                    <div class="flex justify-between gap-2">
-                      <span class="font-bold text-[#172B4D]">${escapeHtml(l.action)}</span>
-                      <span class="text-[10px] text-slate-400">${formatDateID(l.created_at)}</span>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-bold text-[#172B4D]">${escapeHtml(log.action)}</span>
+                      <span class="text-[10px] text-slate-400">${formatDateID(log.created_at)}</span>
                     </div>
-                    <p class="text-slate-600 mt-1">${escapeHtml(l.details)}</p>
+                    <p class="text-slate-600 mt-1">${escapeHtml(log.details)}</p>
                   </div>
-                `).join('') || '<p class="text-xs text-slate-400 text-center py-6">Belum ada aktivitas tercatat.</p>'}
+                `).join('') || '<p class="text-xs text-slate-400 text-center py-4">Belum ada aktivitas.</p>'}
               </div>
             </div>
           </div>
@@ -1300,36 +1519,28 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
     };
 
     // =========================================================================
-    // 9. INVOICES VIEW & FORM
+    // 9. INVOICES VIEW (DATA TAGIHAN)
     // =========================================================================
-    window.startPaymentForInvoice = (invId) => {
-      state.preselectedInvoiceId = invId;
-      state.resubmitPaymentId = null;
-      state.uploadedProof = null;
-      navigateTo('payment');
-    };
-
-    window.viewInvoiceDetail = (invId) => {
-      const inv = getScopedInvoices().find((i) => i.id === invId);
+    window.openInvoiceDetailModal = (invId) => {
+      const inv = state.invoices.find((i) => i.id === invId);
       if (!inv) return;
+      const sch = state.schools.find((s) => s.id === inv.school_id);
       openModal(
         `Detail Tagihan ${inv.invoice_number}`,
-        inv.title,
+        sch ? `${sch.name} • NPSN ${sch.npsn}` : inv.title,
         `
-          <div class="space-y-5 text-sm">
+          <div class="space-y-4 text-xs">
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
-              <div><p class="text-xs text-slate-400">Kategori</p><p class="font-semibold">${escapeHtml(inv.category)}</p></div>
-              <div><p class="text-xs text-slate-400">Periode</p><p class="font-semibold">${escapeHtml(inv.period)}</p></div>
-              <div><p class="text-xs text-slate-400">Tenggat</p><p class="font-semibold">${formatDateID(inv.due_date)}</p></div>
+              <div><p class="text-slate-400">Kategori</p><p class="font-semibold">${escapeHtml(inv.category)}</p></div>
+              <div><p class="text-slate-400">Periode</p><p class="font-semibold">${escapeHtml(inv.period)}</p></div>
+              <div><p class="text-slate-400">Tenggat</p><p class="font-semibold">${formatDateID(inv.due_date)}</p></div>
             </div>
-            ${inv.description ? `<p class="text-xs text-slate-600">${escapeHtml(inv.description)}</p>` : ''}
             <div class="border border-slate-100 rounded-xl overflow-hidden">
-              <table class="w-full text-xs">
+              <table class="w-full text-left">
                 <thead class="bg-slate-50 text-slate-500">
                   <tr>
-                    <th class="py-2.5 px-3 text-left">Komponen</th>
+                    <th class="py-2.5 px-3">Komponen</th>
                     <th class="py-2.5 px-3 text-right">Qty</th>
-                    <th class="py-2.5 px-3 text-right">Harga</th>
                     <th class="py-2.5 px-3 text-right">Subtotal</th>
                   </tr>
                 </thead>
@@ -1338,16 +1549,15 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     <tr>
                       <td class="py-2.5 px-3 font-medium">${escapeHtml(it.description)}</td>
                       <td class="py-2.5 px-3 text-right">${it.quantity}</td>
-                      <td class="py-2.5 px-3 text-right">${formatIDR(it.unit_price)}</td>
                       <td class="py-2.5 px-3 text-right font-semibold">${formatIDR(it.subtotal)}</td>
                     </tr>
                   `).join('')}
                 </tbody>
               </table>
             </div>
-            <div class="p-4 rounded-2xl bg-[#172B4D] text-white space-y-2">
-              <div class="flex justify-between text-xs text-slate-300"><span>Total Tagihan</span><span>${formatIDR(inv.total_amount)}</span></div>
-              <div class="flex justify-between text-xs text-emerald-300"><span>Terverifikasi</span><span>- ${formatIDR(inv.paid_amount)}</span></div>
+            <div class="p-4 rounded-2xl bg-[#172B4D] text-white space-y-1.5">
+              <div class="flex justify-between text-slate-300"><span>Total Tagihan</span><span>${formatIDR(inv.total_amount)}</span></div>
+              <div class="flex justify-between text-emerald-300"><span>Terverifikasi</span><span>- ${formatIDR(inv.paid_amount)}</span></div>
               <div class="flex justify-between text-base font-bold pt-2 border-t border-white/15">
                 <span>Sisa Pembayaran</span><span class="text-[#F28C28]">${formatIDR(inv.remaining_amount)}</span>
               </div>
@@ -1357,80 +1567,33 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       );
     };
 
-    window.confirmDeleteInvoice = (invId) => {
-      openModal(
-        'Konfirmasi Hapus Tagihan',
-        'Tagihan yang sudah memiliki pembayaran terverifikasi dilindungi oleh sistem.',
-        `
-          <p class="text-sm text-slate-600">Apakah Anda yakin ingin menghapus tagihan ini?</p>
-          <div class="flex justify-end gap-2 mt-6">
-            <button onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold">Batal</button>
-            <button onclick="deleteInvoice('${invId}')" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold">Ya, Hapus</button>
-          </div>
-        `,
-        'max-w-md'
-      );
-    };
-
-    window.deleteInvoice = (invId) => {
-      closeModal();
-      const hasVerified = state.payments.some((p) => p.invoice_id === invId && p.status === 'verified');
-      if (hasVerified) {
-        showToast('Penghapusan Ditolak', 'Tagihan sudah memiliki pembayaran terverifikasi. Gunakan fitur Arsip.', 'error');
-        return;
-      }
-      const target = state.invoices.find((i) => i.id === invId);
-      state.invoices = state.invoices.filter((i) => i.id !== invId);
-      recordAudit('DELETE_INVOICE', 'invoice', invId, `Menghapus tagihan ${target?.invoice_number || invId}`);
-      saveLocalState();
-      showToast('Tagihan Dihapus', 'Tagihan berhasil dihapus.', 'success');
-      render();
-    };
-
-    window.changeInvoiceStatus = (invId, newStatus) => {
-      const target = state.invoices.find((i) => i.id === invId);
-      if (!target) return;
-      target.status = newStatus;
-      target.updated_at = new Date().toISOString();
-      state.invoices = state.invoices.map((i) => (i.id === invId ? recalculateInvoice(i) : i));
-      recordAudit('CHANGE_INVOICE_STATUS', 'invoice', invId, `Mengubah status ${target.invoice_number} menjadi ${newStatus}`);
-      saveLocalState();
-      showToast('Status Diperbarui', `Tagihan ${target.invoice_number} kini berstatus ${newStatus}.`, 'info');
-      render();
-    };
-
     const renderInvoicesView = () => {
       const isSuper = state.currentUser.role === 'SUPER_ADMIN';
-      const isSchoolAdmin = state.currentUser.role === 'SCHOOL_ADMIN';
-      const invoices = getScopedInvoices().filter((inv) => {
+      const q = state.invoiceSearch.toLowerCase();
+      const list = getScopedInvoices().filter((inv) => {
         const schName = state.schools.find((s) => s.id === inv.school_id)?.name || '';
-        const q = state.invoiceSearch.toLowerCase();
-        const matchQ = !q || inv.invoice_number.toLowerCase().includes(q) || inv.title.toLowerCase().includes(q) || schName.toLowerCase().includes(q);
-        const matchS = state.invoiceStatusFilter === 'all' || inv.status === state.invoiceStatusFilter;
-        return matchQ && matchS;
+        const matchSearch =
+          !q ||
+          inv.invoice_number.toLowerCase().includes(q) ||
+          inv.title.toLowerCase().includes(q) ||
+          schName.toLowerCase().includes(q);
+        const matchStatus = state.invoiceStatusFilter === 'all' || inv.status === state.invoiceStatusFilter;
+        return matchSearch && matchStatus;
       });
 
       return `
         <div class="space-y-5">
-          <div class="bg-white p-4 rounded-2xl border border-slate-100 flex flex-col md:flex-row gap-3 justify-between">
-            <div class="flex flex-col sm:flex-row gap-3 flex-1">
-              <div class="relative flex-1 max-w-md">
-                <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2"></i>
-                <input type="text" value="${escapeHtml(state.invoiceSearch)}"
-                  oninput="state.invoiceSearch = this.value; render();"
-                  placeholder="Cari nomor tagihan, judul, sekolah..."
-                  class="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#172B4D]" />
-              </div>
-              <select onchange="state.invoiceStatusFilter = this.value; render();"
-                class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                <option value="all" ${state.invoiceStatusFilter === 'all' ? 'selected' : ''}>Semua Status</option>
-                <option value="draft" ${state.invoiceStatusFilter === 'draft' ? 'selected' : ''}>Draft</option>
-                <option value="published" ${state.invoiceStatusFilter === 'published' ? 'selected' : ''}>Belum Lunas</option>
-                <option value="partial" ${state.invoiceStatusFilter === 'partial' ? 'selected' : ''}>Dibayar Sebagian</option>
-                <option value="paid" ${state.invoiceStatusFilter === 'paid' ? 'selected' : ''}>Lunas</option>
-                <option value="archived" ${state.invoiceStatusFilter === 'archived' ? 'selected' : ''}>Arsip</option>
-              </select>
-            </div>
+          <div class="bg-white p-4 rounded-2xl border border-slate-100 flex flex-col sm:flex-row gap-3">
+            <input type="text" value="${escapeHtml(state.invoiceSearch)}" oninput="state.invoiceSearch=this.value; render();"
+              placeholder="Cari nomor tagihan atau sekolah..."
+              class="flex-1 max-w-md px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#172B4D]" />
+            <select onchange="state.invoiceStatusFilter=this.value; render();"
+              class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+              <option value="all" ${state.invoiceStatusFilter === 'all' ? 'selected' : ''}>Semua Status</option>
+              <option value="published" ${state.invoiceStatusFilter === 'published' ? 'selected' : ''}>Belum Lunas</option>
+              <option value="partial" ${state.invoiceStatusFilter === 'partial' ? 'selected' : ''}>Dibayar Sebagian</option>
+              <option value="paid" ${state.invoiceStatusFilter === 'paid' ? 'selected' : ''}>Lunas</option>
+            </select>
           </div>
 
           <div class="bg-white rounded-3xl border border-slate-100 shadow-xs overflow-hidden">
@@ -1440,7 +1603,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   <tr class="bg-[#F4F6F9] text-slate-500 text-xs uppercase tracking-wider">
                     <th class="py-3.5 px-5">No. Tagihan</th>
                     ${isSuper ? '<th class="py-3.5 px-4">Sekolah</th>' : ''}
-                    <th class="py-3.5 px-4">Judul &amp; Periode</th>
+                    <th class="py-3.5 px-4">Judul</th>
                     <th class="py-3.5 px-4 text-right">Total</th>
                     <th class="py-3.5 px-4 text-right">Sisa</th>
                     <th class="py-3.5 px-4">Status</th>
@@ -1448,40 +1611,21 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${invoices.map((inv) => {
+                  ${list.map((inv) => {
                     const sch = state.schools.find((s) => s.id === inv.school_id);
                     return `
                       <tr class="hover:bg-slate-50/70">
-                        <td class="py-4 px-5 font-mono text-xs font-bold text-[#172B4D]">${escapeHtml(inv.invoice_number)}</td>
-                        ${isSuper ? `<td class="py-4 px-4"><p class="font-semibold text-xs">${escapeHtml(sch?.name)}</p><p class="text-[11px] text-slate-400">NPSN ${escapeHtml(sch?.npsn)}</p></td>` : ''}
-                        <td class="py-4 px-4">
-                          <p class="font-semibold text-[#172B4D]">${escapeHtml(inv.title)}</p>
-                          <p class="text-xs text-slate-400">${escapeHtml(inv.period)} • Tenggat ${formatDateID(inv.due_date)}</p>
-                        </td>
+                        <td class="py-4 px-5 font-mono text-xs font-bold">${escapeHtml(inv.invoice_number)}</td>
+                        ${isSuper ? `<td class="py-4 px-4 text-xs font-semibold">${escapeHtml(sch?.name || '-')}</td>` : ''}
+                        <td class="py-4 px-4 text-xs font-semibold">${escapeHtml(inv.title)}</td>
                         <td class="py-4 px-4 text-right font-semibold">${formatIDR(inv.total_amount)}</td>
                         <td class="py-4 px-4 text-right font-bold text-[#F28C28]">${formatIDR(inv.remaining_amount)}</td>
                         <td class="py-4 px-4">${statusBadgeHtml(inv.status)}</td>
                         <td class="py-4 px-5 text-right whitespace-nowrap">
-                          <button onclick="viewInvoiceDetail('${inv.id}')" class="p-2 rounded-lg hover:bg-slate-100 text-slate-500" title="Detail">
-                            <i data-lucide="eye" class="w-4 h-4"></i>
-                          </button>
+                          <button onclick="openInvoiceDetailModal('${inv.id}')" class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50">Detail</button>
                           ${!isSuper && (inv.status === 'published' || inv.status === 'partial') ? `
-                            <button onclick="startPaymentForInvoice('${inv.id}')" class="px-2.5 py-1.5 rounded-lg bg-[#F28C28] text-white text-xs font-semibold ml-1">Bayar</button>
-                          ` : ''}
-                          ${isSchoolAdmin && inv.status === 'draft' ? `
-                            <button onclick="changeInvoiceStatus('${inv.id}', 'published')" class="p-2 rounded-lg hover:bg-blue-50 text-blue-600 ml-1" title="Publikasikan">
-                              <i data-lucide="send" class="w-4 h-4"></i>
-                            </button>
-                          ` : ''}
-                          ${isSchoolAdmin && inv.status !== 'archived' && !inv.id.startsWith('inv-sheet-') ? `
-                            <button onclick="changeInvoiceStatus('${inv.id}', 'archived')" class="p-2 rounded-lg hover:bg-slate-100 text-slate-500 ml-1" title="Arsipkan">
-                              <i data-lucide="archive" class="w-4 h-4"></i>
-                            </button>
-                          ` : ''}
-                          ${isSchoolAdmin && !inv.id.startsWith('inv-sheet-') ? `
-                            <button onclick="confirmDeleteInvoice('${inv.id}')" class="p-2 rounded-lg hover:bg-rose-50 text-rose-500 ml-1" title="Hapus">
-                              <i data-lucide="trash-2" class="w-4 h-4"></i>
-                            </button>
+                            <button onclick="state.preselectedInvoiceId='${inv.id}'; state.resubmitPaymentId=null; navigateTo('payment');"
+                              class="px-3 py-1.5 rounded-lg bg-[#F28C28] text-white text-xs font-semibold ml-1">Bayar</button>
                           ` : ''}
                         </td>
                       </tr>
@@ -1495,184 +1639,22 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       `;
     };
 
-    window.addInvoiceFormItem = () => {
-      state.invoiceFormItems.push({ id: uid('itm'), description: '', quantity: 1, unit_price: 0 });
-      render();
-    };
-
-    window.removeInvoiceFormItem = (idx) => {
-      if (state.invoiceFormItems.length <= 1) return;
-      state.invoiceFormItems.splice(idx, 1);
-      render();
-    };
-
-    window.saveNewInvoice = (targetStatus) => {
-      const title = (document.getElementById('inv-title')?.value || '').trim();
-      const category = document.getElementById('inv-category')?.value || 'Operasional Platform';
-      const period = (document.getElementById('inv-period')?.value || '').trim();
-      const dueDate = document.getElementById('inv-due')?.value || '';
-      const desc = (document.getElementById('inv-desc')?.value || '').trim();
-
-      const items = state.invoiceFormItems.map((it, idx) => ({
-        id: it.id,
-        description: (document.getElementById(`itm-desc-${idx}`)?.value || '').trim(),
-        quantity: Number(document.getElementById(`itm-qty-${idx}`)?.value) || 0,
-        unit_price: Number(document.getElementById(`itm-price-${idx}`)?.value) || 0
-      }));
-
-      if (!title || !dueDate || items.some((i) => !i.description || i.quantity <= 0)) {
-        showToast('Lengkapi Data', 'Judul, tenggat, dan seluruh komponen biaya wajib diisi dengan benar.', 'error');
-        return;
-      }
-
-      const now = new Date().toISOString();
-      const newInv = recalculateInvoice({
-        id: uid('inv'),
-        school_id: state.currentUser.school_id,
-        invoice_number: `INV-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(state.invoices.length + 1).padStart(4, '0')}`,
-        title,
-        category,
-        description: desc,
-        period: period || 'November 2026',
-        issue_date: now.slice(0, 10),
-        due_date: dueDate,
-        items,
-        status: targetStatus,
-        created_by: state.currentUser.id,
-        created_at: now,
-        updated_at: now
-      });
-
-      state.invoices.unshift(newInv);
-      state.invoiceFormItems = [];
-      recordAudit('CREATE_INVOICE', 'invoice', newInv.id, `Membuat tagihan ${newInv.invoice_number} (${formatIDR(newInv.total_amount)})`);
-      pushNotification(state.currentUser.school_id, 'Tagihan Berhasil Dibuat', `${newInv.invoice_number} senilai ${formatIDR(newInv.total_amount)} berhasil dibuat.`, 'success');
-      saveLocalState();
-      showToast('Tagihan Disimpan', `Nomor tagihan ${newInv.invoice_number} berhasil dibuat.`, 'success');
-      navigateTo('invoices');
-    };
-
-    const renderInvoiceFormView = () => {
-      if (state.invoiceFormItems.length === 0) {
-        state.invoiceFormItems = [{ id: uid('itm'), description: '', quantity: 1, unit_price: 0 }];
-      }
-      const totalEst = state.invoiceFormItems.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unit_price) || 0), 0);
-
-      return `
-        <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-100 shadow-xs max-w-4xl mx-auto space-y-6">
-          <div class="flex items-center justify-between border-b border-slate-100 pb-4">
-            <div>
-              <h2 class="text-xl font-bold text-[#172B4D]">Buat Tagihan Baru</h2>
-              <p class="text-xs text-slate-400 mt-0.5">Tambahkan satu atau beberapa komponen biaya dalam satu tagihan.</p>
-            </div>
-            <button onclick="navigateTo('invoices')" class="text-xs font-semibold text-slate-500 hover:text-[#172B4D]">Kembali</button>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div class="sm:col-span-2">
-              <label class="block text-xs font-semibold mb-1.5">Judul Tagihan *</label>
-              <input id="inv-title" type="text" placeholder="Contoh: Iuran Operasional Pendidikan" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold mb-1.5">Kategori</label>
-              <select id="inv-category" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                <option>Operasional Platform</option>
-                <option>Pelatihan &amp; SDM</option>
-                <option>Sarana &amp; Prasarana</option>
-                <option>Administrasi Pendidikan</option>
-              </select>
-            </div>
-            <div>
-              <label class="block text-xs font-semibold mb-1.5">Periode *</label>
-              <input id="inv-period" type="text" value="November 2026" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold mb-1.5">Tenggat Pembayaran *</label>
-              <input id="inv-due" type="date" value="2026-11-30" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold mb-1.5">Deskripsi</label>
-              <input id="inv-desc" type="text" placeholder="Keterangan tambahan (opsional)" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
-            </div>
-          </div>
-
-          <div class="space-y-3">
-            <div class="flex items-center justify-between">
-              <h3 class="text-sm font-bold text-[#172B4D]">Rincian Komponen Biaya</h3>
-              <button type="button" onclick="addInvoiceFormItem()" class="px-3 py-1.5 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-xs font-semibold flex items-center gap-1">
-                <i data-lucide="plus-circle" class="w-3.5 h-3.5 text-[#F28C28]"></i> Tambah Komponen
-              </button>
-            </div>
-            ${state.invoiceFormItems.map((it, idx) => `
-              <div class="grid grid-cols-12 gap-2.5 p-3.5 rounded-2xl bg-[#F4F6F9]/70 items-end">
-                <div class="col-span-12 sm:col-span-5">
-                  <label class="block text-[11px] font-semibold text-slate-500 mb-1">Komponen *</label>
-                  <input id="itm-desc-${idx}" type="text" value="${escapeHtml(it.description)}" oninput="state.invoiceFormItems[${idx}].description=this.value" placeholder="Nama biaya" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs" />
-                </div>
-                <div class="col-span-4 sm:col-span-2">
-                  <label class="block text-[11px] font-semibold text-slate-500 mb-1">Qty *</label>
-                  <input id="itm-qty-${idx}" type="number" min="1" value="${it.quantity}" oninput="state.invoiceFormItems[${idx}].quantity=Number(this.value)||0; render();" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs" />
-                </div>
-                <div class="col-span-8 sm:col-span-3">
-                  <label class="block text-[11px] font-semibold text-slate-500 mb-1">Harga Satuan (Rp) *</label>
-                  <input id="itm-price-${idx}" type="number" min="0" value="${it.unit_price}" oninput="state.invoiceFormItems[${idx}].unit_price=Number(this.value)||0; render();" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs" />
-                </div>
-                <div class="col-span-12 sm:col-span-2 flex items-center justify-between sm:justify-end gap-2">
-                  <span class="text-xs font-bold">${formatIDR((Number(it.quantity) || 0) * (Number(it.unit_price) || 0))}</span>
-                  ${state.invoiceFormItems.length > 1 ? `<button type="button" onclick="removeInvoiceFormItem(${idx})" class="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
-                </div>
-              </div>
-            `).join('')}
-            <div class="p-5 rounded-2xl bg-[#172B4D] text-white flex items-center justify-between">
-              <span class="text-xs text-slate-300">Total Tagihan</span>
-              <span class="text-2xl font-extrabold text-[#F28C28]">${formatIDR(totalEst)}</span>
-            </div>
-          </div>
-
-          <div class="flex justify-end gap-3 pt-4 border-t border-slate-100">
-            <button type="button" onclick="saveNewInvoice('draft')" class="px-5 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold">Simpan Draft</button>
-            <button type="button" onclick="saveNewInvoice('published')" class="px-6 py-2.5 rounded-xl bg-[#F28C28] text-white text-sm font-semibold">Publikasikan Tagihan</button>
-          </div>
-        </div>
-      `;
-    };
+    const renderInvoiceFormView = () => renderInvoicesView();
 
     // =========================================================================
-    // 10. PAYMENT SUBMISSION, TRANSACTIONS & VERIFICATION VIEWS
+    // 10. PAYMENT SUBMISSION, TRANSACTIONS & VERIFICATION MODULES
     // =========================================================================
-    window.handleProofFileSelect = (input) => {
-      const file = input.files?.[0];
-      if (!file) return;
-      const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'];
-      if (!allowed.includes(file.type)) {
-        showToast('Format Tidak Didukung', 'Gunakan file JPG, JPEG, PNG, atau PDF.', 'error');
-        input.value = '';
-        return;
-      }
-      if (file.size > 5 * 1024 * 1024) {
-        showToast('File Terlalu Besar', 'Ukuran maksimal bukti transfer adalah 5 MB.', 'error');
-        input.value = '';
-        return;
-      }
-      const reader = new FileReader();
-      reader.onload = () => {
-        state.uploadedProof = { url: String(reader.result), name: file.name, type: file.type };
-        render();
-      };
-      reader.readAsDataURL(file);
-    };
-
     window.handlePaymentSubmit = async (e) => {
       e.preventDefault();
       if (state.isSubmittingPayment) return;
 
       const invId = document.getElementById('pay-invoice')?.value;
       const bankId = document.getElementById('pay-bank')?.value;
-      const amount = Number(document.getElementById('pay-amount')?.value) || 0;
+      const amount = parseRibuan(document.getElementById('pay-amount')?.value);
       const transferDate = document.getElementById('pay-date')?.value;
       const senderName = (document.getElementById('pay-sender')?.value || '').trim();
       const senderBank = (document.getElementById('pay-sbank')?.value || '').trim();
-      const manualDriveLink = (document.getElementById('pay-drive-link')?.value || '').trim();
+      const otherNotes = (document.getElementById('pay-notes')?.value || '').trim();
 
       const inv = getScopedInvoices().find((i) => i.id === invId);
       const school = getCurrentSchool();
@@ -1682,12 +1664,12 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         showToast('Nominal Tidak Valid', `Nominal harus antara Rp 1 hingga ${formatIDR(inv.remaining_amount)}.`, 'error');
         return;
       }
-      if (!state.uploadedProof && !manualDriveLink) {
-        showToast('Bukti Transfer Wajib', 'Mohon unggah file bukti transfer (JPG/PNG/PDF, maks. 5 MB) atau isi link Google Drive.', 'error');
+      if (!state.uploadedProof) {
+        showToast('Bukti Transfer Wajib', 'Mohon unggah file bukti transfer (JPG, JPEG, PNG, atau PDF maks. 5 MB).', 'error');
         return;
       }
 
-      let driveFileUrl = manualDriveLink || '';
+      let driveFileUrl = '';
       let syncedToSheet = false;
 
       if (state.gasWebhookUrl) {
@@ -1710,7 +1692,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             transferDate,
             senderName,
             senderBank,
-            driveLink: manualDriveLink || '',
+            notes: otherNotes,
+            driveLink: '',
             fileName: state.uploadedProof ? state.uploadedProof.name : '',
             mimeType: finalMime,
             fileBase64: base64Body
@@ -1765,10 +1748,11 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         transfer_date: transferDate,
         sender_name: senderName,
         sender_bank: senderBank,
-        proof_url: state.uploadedProof ? state.uploadedProof.url : driveFileUrl,
+        notes: otherNotes,
+        proof_url: state.uploadedProof.url,
         drive_link: driveFileUrl,
-        proof_file_name: state.uploadedProof ? state.uploadedProof.name : 'Link Bukti Google Drive',
-        proof_file_type: state.uploadedProof ? state.uploadedProof.type : 'link/drive',
+        proof_file_name: state.uploadedProof.name,
+        proof_file_type: state.uploadedProof.type,
         status: 'pending', // Wajib Menunggu Verifikasi hingga diterima & dicentang Super Admin
         synced_to_sheet: syncedToSheet,
         replaces_payment_id: state.resubmitPaymentId || null,
@@ -1874,9 +1858,9 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   <div>
                     <div class="flex justify-between mb-1.5">
                       <label class="block text-xs font-semibold">Nominal Transfer (Rp) *</label>
-                      <button type="button" onclick="document.getElementById('pay-amount').value='${selectedInv.remaining_amount}'" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
+                      <button type="button" onclick="document.getElementById('pay-amount').value=formatRibuan(${selectedInv.remaining_amount})" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
                     </div>
-                    <input id="pay-amount" type="number" required min="1" max="${selectedInv.remaining_amount}" value="${resubmitPay ? resubmitPay.amount : selectedInv.remaining_amount}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <input id="pay-amount" type="text" inputmode="numeric" required oninput="formatAmountInput(this)" value="${formatRibuan(resubmitPay ? resubmitPay.amount : selectedInv.remaining_amount)}" placeholder="Contoh: 1.807.300" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold" />
                   </div>
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Tanggal Transfer *</label>
@@ -1911,8 +1895,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     ` : ''}
                   </div>
                   <div class="sm:col-span-2">
-                    <label class="block text-xs font-semibold mb-1.5">Atau Link Bukti Google Drive (Opsional jika file sudah diunggah manual)</label>
-                    <input id="pay-drive-link" type="url" placeholder="https://drive.google.com/file/d/..." class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-xs" />
+                    <label class="block text-xs font-semibold mb-1.5">Keterangan Lainnya (Opsional)</label>
+                    <input id="pay-notes" type="text" value="${escapeHtml(resubmitPay?.notes || '')}" placeholder="Contoh: Pembayaran tahap 1, transfer via teller, dll." class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
                   </div>
                 </div>
 
@@ -1952,6 +1936,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <div><p class="text-slate-400">Pengirim</p><p class="font-semibold">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</p></div>
               <div><p class="text-slate-400">Tanggal Transfer</p><p class="font-semibold">${formatDateID(p.transfer_date)}</p></div>
             </div>
+            ${p.notes ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><p class="text-slate-400">Keterangan Lainnya</p><p class="font-medium text-[#172B4D] mt-0.5">${escapeHtml(p.notes)}</p></div>` : ''}
             ${linkUrl ? `
               <a href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener noreferrer"
                 class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#172B4D] text-white font-semibold">
@@ -2089,6 +2074,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <div><p class="text-slate-400">Sekolah</p><p class="font-bold text-sm">${escapeHtml(sch?.name)}</p><p>NPSN: ${escapeHtml(sch?.npsn)}</p></div>
               <div><p class="text-slate-400">Nominal &amp; Tanggal</p><p class="font-extrabold text-base text-[#F28C28]">${formatIDR(p.amount)}</p><p>${formatDateID(p.transfer_date)}</p></div>
             </div>
+            ${p.notes ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><p class="text-slate-400">Keterangan Lainnya</p><p class="font-medium text-[#172B4D] mt-0.5">${escapeHtml(p.notes)}</p></div>` : ''}
             ${linkUrl ? `<a href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#172B4D] text-white font-semibold">Buka Bukti di Google Drive</a>` : ''}
             ${isDataImage ? `<img src="${p.proof_url}" alt="Bukti" class="w-full max-h-72 object-contain rounded-xl border border-slate-200" />` : ''}
             ${p.status === 'pending' ? `
@@ -2769,35 +2755,51 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
     const renderSettingsView = () => `
       <div class="space-y-6 max-w-4xl">
-        <div class="bg-white rounded-3xl p-6 sm:p-7 border border-slate-100 shadow-xs space-y-4">
-          <div class="flex flex-wrap items-center justify-between gap-3">
+        <!-- Sistem Aktivasi & Maintenance Web -->
+        <div class="bg-white rounded-3xl p-6 sm:p-7 border border-slate-100 shadow-xs space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h3 class="text-base font-bold text-[#172B4D]">Integrasi Google Drive &amp; Google Sheets (Kolom O &amp; Kolom S)</h3>
-              <p class="text-xs text-slate-400">
-                Upload bukti transfer otomatis ke folder <code class="font-mono font-bold">${GOOGLE_DRIVE_FOLDER_ID}</code> dan tulis Nominal ke <strong>Kolom O</strong> serta Link Bukti ke <strong>Kolom S</strong>.
+              <h3 class="text-base font-bold text-[#172B4D]">Sistem Aktivasi Web &amp; Mode Maintenance</h3>
+              <p class="text-xs text-slate-400 mt-0.5">
+                Atur status publikasi web. Saat diset <strong>Tidak Terbit</strong>, seluruh sekolah akan melihat halaman proses maintenance.
               </p>
             </div>
-            <button onclick="copyToClipboard(GOOGLE_APPS_SCRIPT_CODE, 'Kode Google Apps Script')"
-              class="px-4 py-2 rounded-xl bg-[#F28C28] text-white text-xs font-semibold flex items-center gap-1.5">
-              <i data-lucide="copy" class="w-3.5 h-3.5"></i> Salin Kode Apps Script
-            </button>
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="previewMaintenanceModal()"
+                class="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-[#172B4D] flex items-center gap-1.5">
+                <i data-lucide="eye" class="w-3.5 h-3.5"></i> Pratinjau
+              </button>
+              ${state.isWebPublished ? `
+                <button type="button" onclick="toggleWebActivation(false)"
+                  class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <i data-lucide="power-off" class="w-3.5 h-3.5"></i> Tidak Terbit
+                </button>
+              ` : `
+                <button type="button" onclick="toggleWebActivation(true)"
+                  class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5">
+                  <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i> Terbitkan Web
+                </button>
+              `}
+            </div>
           </div>
 
-          <div class="flex flex-col sm:flex-row gap-2">
-            <input id="settings-gas-url" type="url" value="${escapeHtml(state.gasWebhookUrl)}"
-              placeholder="Tempel URL Web App Google Apps Script (https://script.google.com/macros/s/.../exec)"
-              class="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 text-xs" />
-            <button onclick="saveGasWebhookUrl(document.getElementById('settings-gas-url').value)"
-              class="px-5 py-2.5 rounded-xl bg-[#172B4D] text-white text-xs font-semibold shrink-0">
-              Simpan URL
-            </button>
-            <button onclick="testGasConnection()"
-              class="px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold shrink-0">
-              Tes Koneksi
-            </button>
-          </div>
-
-          <pre class="p-4 rounded-2xl bg-[#0F172A] text-slate-200 text-xs overflow-x-auto max-h-80 font-mono">${escapeHtml(GOOGLE_APPS_SCRIPT_CODE)}</pre>
+          <form onsubmit="saveMaintenanceSettings(event)" class="space-y-3 pt-3 border-t border-slate-100">
+            <div>
+              <label class="block text-xs font-semibold text-[#172B4D] mb-1">Pesan Maintenance untuk Sekolah</label>
+              <textarea id="maint-msg-input" rows="2" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#172B4D]">${escapeHtml(state.maintenanceMessage)}</textarea>
+            </div>
+            <div class="flex flex-col sm:flex-row gap-3 items-end">
+              <div class="flex-1 w-full">
+                <label class="block text-xs font-semibold text-[#172B4D] mb-1">Estimasi Kembali Online</label>
+                <input id="maint-eta-input" type="text" value="${escapeHtml(state.maintenanceEta)}"
+                  placeholder="Contoh: Hari ini pukul 14.00 WIB"
+                  class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#172B4D]" />
+              </div>
+              <button type="submit" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold shrink-0">
+                Simpan Pesan
+              </button>
+            </div>
+          </form>
         </div>
 
         <div class="bg-white rounded-3xl p-6 sm:p-7 border border-slate-100 shadow-xs space-y-4">
@@ -2996,6 +2998,18 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               </div>
             </header>
 
+            ${isSuper && !state.isWebPublished ? `
+              <div class="bg-[#F28C28] text-white px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold no-print">
+                <span class="flex items-center gap-2">
+                  <i data-lucide="wrench" class="w-4 h-4 shrink-0"></i>
+                  Status Web: TIDAK TERBIT (Halaman Maintenance aktif untuk seluruh sekolah)
+                </span>
+                <button onclick="toggleWebActivation(true)" class="px-3 py-1 rounded-lg bg-[#172B4D] hover:bg-[#1f3966] text-white text-[11px] font-bold transition">
+                  Terbitkan Kembali
+                </button>
+              </div>
+            ` : ''}
+
             <main class="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
               ${contentHtml}
             </main>
@@ -3021,11 +3035,21 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
     const render = () => {
       const app = document.getElementById('app');
       if (!app) return;
-      app.innerHTML = state.currentUser ? renderAuthenticatedApp() : renderLoginPage();
+      if (!state.isWebPublished && state.currentUser?.role !== 'SUPER_ADMIN') {
+        app.innerHTML = renderMaintenancePage();
+      } else {
+        app.innerHTML = state.currentUser ? renderAuthenticatedApp() : renderLoginPage();
+      }
       lucide.createIcons();
     };
 
     window.addEventListener('DOMContentLoaded', () => {
+      const saved = loadLocalState();
+      if (saved && typeof saved.isWebPublished === 'boolean') {
+        state.isWebPublished = saved.isWebPublished;
+      }
+      if (saved?.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
+      if (saved?.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
       syncGoogleSheetData(true);
     });
 
@@ -3034,6 +3058,9 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       if (ev.key === STORAGE_KEY) {
         const saved = loadLocalState();
         if (saved) {
+          if (typeof saved.isWebPublished === 'boolean') state.isWebPublished = saved.isWebPublished;
+          if (saved.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
+          if (saved.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
           if (saved.payments) state.payments = saved.payments;
           if (saved.notifications) state.notifications = saved.notifications;
           if (saved.auditLogs) state.auditLogs = saved.auditLogs;
