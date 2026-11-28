@@ -169,11 +169,11 @@ function doPost(e) {
     const prevO = Number(String(cellO.getValue() || '0').replace(/([.,]00)$/, '').replace(/[^\\d]/g, '')) || 0;
     const nextO = prevO + (Number(data.amount) || 0);
     cellO.setValue(nextO);
+    if (data.paymentNote) sheet.getRange(targetRow, 16).setValue(data.paymentNote);
     if (fileUrl) sheet.getRange(targetRow, 19).setValue(fileUrl);
     if (data.transferDate) sheet.getRange(targetRow, 21).setValue(data.transferDate);
     SpreadsheetApp.flush();
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, amountColO: nextO, fileUrl })).setMimeType(ContentService.MimeType.JSON);
-  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, amountColO: nextO, paymentNoteColP: data.paymentNote || '', fileUrl })).setMimeType(ContentService.MimeType.JSON);
     return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) })).setMimeType(ContentService.MimeType.JSON);
   } finally {
     lock.releaseLock();
@@ -264,8 +264,56 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
     const parseRibuan = (val) => Number(String(val ?? '').replace(/[^\d]/g, '')) || 0;
 
-    window.formatAmountInput = (el) => {
+    const getPaymentNoteInfo = (paidAmount, targetAmount) => {
+      const paid = Number(paidAmount) || 0;
+      const target = Number(targetAmount) || 0;
+      const diff = paid - target;
+      if (diff === 0) {
+        return {
+          text: '0 (Lunas)',
+          sheetText: '0 (Lunas)',
+          cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+          type: 'lunas'
+        };
+      }
+      if (diff > 0) {
+        const label = `Kelebihan ${formatIDR(diff)}`;
+        return {
+          text: label,
+          sheetText: label,
+          cls: 'bg-blue-50 text-blue-700 border-blue-200',
+          type: 'kelebihan'
+        };
+      }
+      const label = `Kekurangan ${formatIDR(Math.abs(diff))}`;
+      return {
+        text: label,
+        sheetText: label,
+        cls: 'bg-rose-50 text-rose-700 border-rose-200',
+        type: 'kekurangan'
+      };
+    };
+
+    const paymentNoteBadgeHtml = (paidAmount, targetAmount) => {
+      const info = getPaymentNoteInfo(paidAmount, targetAmount);
+      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${info.cls}">${escapeHtml(info.text)}</span>`;
+    };
+
+    window.updateLivePaymentNote = (remainingAmount) => {
+      const input = document.getElementById('pay-amount');
+      const box = document.getElementById('pay-keterangan-box');
+      if (!input || !box) return;
+      const val = parseRibuan(input.value);
+      const info = getPaymentNoteInfo(val, remainingAmount);
+      box.className = `w-full px-4 py-2.5 rounded-xl border text-sm font-bold ${info.cls}`;
+      box.textContent = info.text;
+    };
+
+    window.formatAmountInput = (el, remainingAmount) => {
       el.value = formatRibuan(el.value);
+      if (remainingAmount !== undefined) {
+        window.updateLivePaymentNote(remainingAmount);
+      }
     };
 
     const maskNominal = (amount) => (state.hideNominal ? 'Rp ••••••••' : formatIDR(amount));
@@ -1652,22 +1700,24 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       const bankId = document.getElementById('pay-bank')?.value;
       const amount = parseRibuan(document.getElementById('pay-amount')?.value);
       const transferDate = document.getElementById('pay-date')?.value;
-      const senderName = (document.getElementById('pay-sender')?.value || '').trim();
-      const senderBank = (document.getElementById('pay-sbank')?.value || '').trim();
       const otherNotes = (document.getElementById('pay-notes')?.value || '').trim();
 
       const inv = getScopedInvoices().find((i) => i.id === invId);
       const school = getCurrentSchool();
       if (!inv || !school) return;
 
-      if (amount <= 0 || amount > inv.remaining_amount) {
-        showToast('Nominal Tidak Valid', `Nominal harus antara Rp 1 hingga ${formatIDR(inv.remaining_amount)}.`, 'error');
+      if (amount <= 0) {
+        showToast('Nominal Tidak Valid', 'Nominal transfer harus lebih dari Rp 0.', 'error');
         return;
       }
       if (!state.uploadedProof) {
         showToast('Bukti Transfer Wajib', 'Mohon unggah file bukti transfer (JPG, JPEG, PNG, atau PDF maks. 5 MB).', 'error');
         return;
       }
+
+      const paymentNoteInfo = getPaymentNoteInfo(amount, inv.remaining_amount);
+      const senderName = school.name;
+      const senderBank = '-';
 
       let driveFileUrl = '';
       let syncedToSheet = false;
@@ -1689,6 +1739,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             npsn: school.npsn,
             schoolName: school.name,
             amount,
+            paymentNote: paymentNoteInfo.sheetText,
             transferDate,
             senderName,
             senderBank,
@@ -1726,7 +1777,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 body: payloadStr
               });
               syncedToSheet = true;
-              showToast('Terkirim ke Google Sheets', 'Data & bukti transfer dikirim (mode kompatibilitas). Cek Kolom O & S di spreadsheet.', 'info');
+              showToast('Terkirim ke Google Sheets', 'Data & bukti transfer dikirim (mode kompatibilitas). Cek Kolom O, P & S di spreadsheet.', 'info');
             } else {
               throw corsErr;
             }
@@ -1745,6 +1796,9 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         invoice_id: inv.id,
         bank_account_id: bankId,
         amount,
+        target_amount: inv.remaining_amount,
+        payment_note: paymentNoteInfo.text,
+        payment_note_type: paymentNoteInfo.type,
         transfer_date: transferDate,
         sender_name: senderName,
         sender_bank: senderBank,
@@ -1801,6 +1855,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       const selectedInv = payableInvoices.find((i) => i.id === state.preselectedInvoiceId) || payableInvoices[0] || null;
       const activeBanks = state.bankAccounts.filter((b) => b.is_active);
       const resubmitPay = state.resubmitPaymentId ? getScopedPayments().find((p) => p.id === state.resubmitPaymentId) : null;
+      const initialAmount = resubmitPay ? resubmitPay.amount : (selectedInv ? selectedInv.remaining_amount : 0);
+      const initialNoteInfo = selectedInv ? getPaymentNoteInfo(initialAmount, selectedInv.remaining_amount) : null;
 
       return `
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1808,7 +1864,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 class="text-xl font-bold text-[#172B4D]">${resubmitPay ? 'Kirim Bukti Pembayaran Pengganti' : 'Input Pembayaran & Upload Bukti'}</h2>
-                <p class="text-xs text-slate-400 mt-0.5">Nominal otomatis masuk ke Kolom O dan link bukti Google Drive ke Kolom S.</p>
+                <p class="text-xs text-slate-400 mt-0.5">Nominal masuk ke Kolom O, Keterangan Pembayaran ke Kolom P, dan link bukti Google Drive ke Kolom S.</p>
               </div>
               <a href="${GOOGLE_DRIVE_FOLDER_URL}" target="_blank" rel="noopener noreferrer"
                 class="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-semibold flex items-center gap-1.5">
@@ -1858,21 +1914,17 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   <div>
                     <div class="flex justify-between mb-1.5">
                       <label class="block text-xs font-semibold">Nominal Transfer (Rp) *</label>
-                      <button type="button" onclick="document.getElementById('pay-amount').value=formatRibuan(${selectedInv.remaining_amount})" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
+                      <button type="button" onclick="document.getElementById('pay-amount').value=formatRibuan(${selectedInv.remaining_amount}); updateLivePaymentNote(${selectedInv.remaining_amount});" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
                     </div>
-                    <input id="pay-amount" type="text" inputmode="numeric" required oninput="formatAmountInput(this)" value="${formatRibuan(resubmitPay ? resubmitPay.amount : selectedInv.remaining_amount)}" placeholder="Contoh: 1.807.300" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold" />
+                    <input id="pay-amount" type="text" inputmode="numeric" required oninput="formatAmountInput(this, ${selectedInv.remaining_amount})" value="${formatRibuan(initialAmount)}" placeholder="Contoh: 1.807.300" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold" />
                   </div>
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Tanggal Transfer *</label>
                     <input id="pay-date" type="date" required value="${new Date().toISOString().slice(0, 10)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
                   </div>
                   <div>
-                    <label class="block text-xs font-semibold mb-1.5">Bank Pengirim *</label>
-                    <input id="pay-sbank" type="text" required value="${escapeHtml(resubmitPay?.sender_bank || '')}" placeholder="Contoh: BPD Jateng / BRI / Mandiri" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
-                  </div>
-                  <div class="sm:col-span-2">
-                    <label class="block text-xs font-semibold mb-1.5">Nama Pengirim *</label>
-                    <input id="pay-sender" type="text" required value="${escapeHtml(resubmitPay?.sender_name || '')}" placeholder="Nama pemilik rekening / bendahara" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <label class="block text-xs font-semibold mb-1.5">Keterangan Pembayaran (Otomatis)</label>
+                    <div id="pay-keterangan-box" class="w-full px-4 py-2.5 rounded-xl border text-sm font-bold ${initialNoteInfo.cls}">${escapeHtml(initialNoteInfo.text)}</div>
                   </div>
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-semibold mb-1.5">Upload Bukti Transfer (JPG, JPEG, PNG, PDF • Maks. 5 MB) *</label>
@@ -1923,6 +1975,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
     window.viewPaymentProofModal = (payId) => {
       const p = state.payments.find((x) => x.id === payId);
       if (!p) return;
+      const inv = state.invoices.find((i) => i.id === p.invoice_id);
+      const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
       const isDataImage = p.proof_url && p.proof_url.startsWith('data:image/');
       const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
       openModal(
@@ -1933,7 +1987,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             <div class="grid grid-cols-2 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
               <div><p class="text-slate-400">Nominal</p><p class="font-bold text-base text-[#172B4D]">${formatIDR(p.amount)}</p></div>
               <div><p class="text-slate-400">Status</p><div class="mt-1">${statusBadgeHtml(p.status)}</div></div>
-              <div><p class="text-slate-400">Pengirim</p><p class="font-semibold">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</p></div>
+              <div><p class="text-slate-400">Keterangan Pembayaran</p><div class="mt-1">${paymentNoteBadgeHtml(p.amount, targetAmt)}</div></div>
               <div><p class="text-slate-400">Tanggal Transfer</p><p class="font-semibold">${formatDateID(p.transfer_date)}</p></div>
             </div>
             ${p.notes ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><p class="text-slate-400">Keterangan Lainnya</p><p class="font-medium text-[#172B4D] mt-0.5">${escapeHtml(p.notes)}</p></div>` : ''}
@@ -1961,8 +2015,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 <tr class="bg-[#F4F6F9] text-slate-500 text-xs uppercase tracking-wider">
                   <th class="py-3.5 px-5">Tanggal</th>
                   <th class="py-3.5 px-4">No. Tagihan</th>
-                  <th class="py-3.5 px-4">Pengirim</th>
                   <th class="py-3.5 px-4 text-right">Nominal</th>
+                  <th class="py-3.5 px-4">Keterangan Pembayaran</th>
                   <th class="py-3.5 px-4">Status</th>
                   <th class="py-3.5 px-5 text-right">Aksi</th>
                 </tr>
@@ -1970,12 +2024,13 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <tbody class="divide-y divide-slate-100">
                 ${payments.map((p) => {
                   const inv = invoices.find((i) => i.id === p.invoice_id);
+                  const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
                   return `
                     <tr class="hover:bg-slate-50/70">
                       <td class="py-4 px-5 text-xs">${formatDateID(p.transfer_date)}</td>
                       <td class="py-4 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
-                      <td class="py-4 px-4 text-xs"><p class="font-semibold">${escapeHtml(p.sender_name)}</p><p class="text-slate-400">${escapeHtml(p.sender_bank)}</p></td>
                       <td class="py-4 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
+                      <td class="py-4 px-4">${paymentNoteBadgeHtml(p.amount, targetAmt)}</td>
                       <td class="py-4 px-4">
                         <div class="flex items-center gap-1.5 flex-wrap">
                           ${statusBadgeHtml(p.status)}
@@ -2063,6 +2118,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       if (!p) return;
       const sch = state.schools.find((s) => s.id === p.school_id);
       const inv = state.invoices.find((i) => i.id === p.invoice_id);
+      const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
       const isDataImage = p.proof_url && p.proof_url.startsWith('data:image/');
       const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
       openModal(
@@ -2070,9 +2126,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         `${sch?.name || ''} • ${inv?.invoice_number || ''}`,
         `
           <div class="space-y-4 text-xs">
-            <div class="grid grid-cols-2 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
               <div><p class="text-slate-400">Sekolah</p><p class="font-bold text-sm">${escapeHtml(sch?.name)}</p><p>NPSN: ${escapeHtml(sch?.npsn)}</p></div>
               <div><p class="text-slate-400">Nominal &amp; Tanggal</p><p class="font-extrabold text-base text-[#F28C28]">${formatIDR(p.amount)}</p><p>${formatDateID(p.transfer_date)}</p></div>
+              <div><p class="text-slate-400">Keterangan Pembayaran</p><div class="mt-1.5">${paymentNoteBadgeHtml(p.amount, targetAmt)}</div></div>
             </div>
             ${p.notes ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><p class="text-slate-400">Keterangan Lainnya</p><p class="font-medium text-[#172B4D] mt-0.5">${escapeHtml(p.notes)}</p></div>` : ''}
             ${linkUrl ? `<a href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#172B4D] text-white font-semibold">Buka Bukti di Google Drive</a>` : ''}
@@ -2114,8 +2171,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   <tr class="bg-[#F4F6F9] text-slate-500 text-xs uppercase">
                     <th class="py-3.5 px-5">Sekolah</th>
                     <th class="py-3.5 px-4">No. Tagihan</th>
-                    <th class="py-3.5 px-4">Pengirim</th>
                     <th class="py-3.5 px-4 text-right">Nominal</th>
+                    <th class="py-3.5 px-4">Keterangan Pembayaran</th>
                     <th class="py-3.5 px-4">Status</th>
                     <th class="py-3.5 px-4">Lihat Bukti</th>
                     <th class="py-3.5 px-5 text-right">Aksi</th>
@@ -2125,6 +2182,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   ${list.map((p) => {
                     const sch = state.schools.find((s) => s.id === p.school_id);
                     const inv = state.invoices.find((i) => i.id === p.invoice_id);
+                    const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
                     const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
                     const hasProof = Boolean((p.proof_url && p.proof_url.trim()) || linkUrl);
                     return `
@@ -2133,12 +2191,12 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                           <p class="font-bold text-xs text-[#172B4D]">${escapeHtml(sch?.name || '-')}</p>
                           <p class="text-[11px] text-slate-400">NPSN ${escapeHtml(sch?.npsn || '-')}</p>
                         </td>
-                        <td class="py-3.5 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
-                        <td class="py-3.5 px-4 text-xs">
-                          <p class="font-semibold">${escapeHtml(p.sender_name)}</p>
-                          <p class="text-slate-400">${escapeHtml(p.sender_bank)} • ${formatDateID(p.transfer_date)}</p>
+                        <td class="py-3.5 px-4">
+                          <p class="font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</p>
+                          <p class="text-[11px] text-slate-400">${formatDateID(p.transfer_date)}</p>
                         </td>
                         <td class="py-3.5 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
+                        <td class="py-3.5 px-4">${paymentNoteBadgeHtml(p.amount, targetAmt)}</td>
                         <td class="py-3.5 px-4">
                           <div class="flex items-center gap-1.5 flex-wrap">
                             ${statusBadgeHtml(p.status)}
@@ -2529,22 +2587,25 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         const list = getFilteredReportPayments();
         exportToExcelCSV(
           'EDU-PAY_Laporan_Pembayaran',
-          ['Tanggal', 'Sekolah', 'No Tagihan', 'Pengirim', 'Bank', 'Nominal', 'Status'],
-          list.map((p) => [
-            p.transfer_date,
-            state.schools.find((s) => s.id === p.school_id)?.name || '-',
-            state.invoices.find((i) => i.id === p.invoice_id)?.invoice_number || '-',
-            p.sender_name,
-            p.sender_bank,
-            p.amount,
-            p.status
-          ])
+          ['Tanggal', 'Sekolah', 'No Tagihan', 'Nominal', 'Keterangan Pembayaran', 'Status'],
+          list.map((p) => {
+            const inv = state.invoices.find((i) => i.id === p.invoice_id);
+            const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
+            return [
+              p.transfer_date,
+              state.schools.find((s) => s.id === p.school_id)?.name || '-',
+              inv?.invoice_number || '-',
+              p.amount,
+              getPaymentNoteInfo(p.amount, targetAmt).text,
+              p.status
+            ];
+          })
         );
       } else {
         const invoices = getFilteredReportInvoices();
         exportToExcelCSV(
           'EDU-PAY_Laporan_Tagihan',
-          ['No Tagihan', 'Sekolah', 'Judul', 'Periode', 'Total', 'Terverifikasi', 'Sisa', 'Status'],
+          ['No Tagihan', 'Sekolah', 'Judul', 'Periode', 'Total', 'Terverifikasi', 'Sisa', 'Keterangan Pembayaran', 'Status'],
           invoices.map((i) => [
             i.invoice_number,
             state.schools.find((s) => s.id === i.school_id)?.name || '-',
@@ -2553,6 +2614,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             i.total_amount,
             i.paid_amount,
             i.remaining_amount,
+            getPaymentNoteInfo(i.paid_amount, i.total_amount).text,
             i.status
           ])
         );
@@ -2602,22 +2664,26 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     <th class="py-3 px-3">Tanggal</th>
                     ${isSuper ? '<th class="py-3 px-3">Sekolah</th>' : ''}
                     <th class="py-3 px-3">No. Tagihan</th>
-                    <th class="py-3 px-3">Pengirim</th>
                     <th class="py-3 px-3 text-right">Nominal</th>
+                    <th class="py-3 px-3">Keterangan Pembayaran</th>
                     <th class="py-3 px-3">Status</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${payments.map((p) => `
-                    <tr>
-                      <td class="py-3 px-3">${formatDateID(p.transfer_date)}</td>
-                      ${isSuper ? `<td class="py-3 px-3">${escapeHtml(state.schools.find((s) => s.id === p.school_id)?.name)}</td>` : ''}
-                      <td class="py-3 px-3 font-mono font-bold">${escapeHtml(state.invoices.find((i) => i.id === p.invoice_id)?.invoice_number || '-')}</td>
-                      <td class="py-3 px-3">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</td>
-                      <td class="py-3 px-3 text-right font-bold">${formatIDR(p.amount)}</td>
-                      <td class="py-3 px-3">${statusBadgeHtml(p.status)}</td>
-                    </tr>
-                  `).join('') || '<tr><td colspan="6" class="py-8 text-center text-slate-400">Tidak ada data pembayaran.</td></tr>'}
+                  ${payments.map((p) => {
+                    const inv = state.invoices.find((i) => i.id === p.invoice_id);
+                    const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
+                    return `
+                      <tr>
+                        <td class="py-3 px-3">${formatDateID(p.transfer_date)}</td>
+                        ${isSuper ? `<td class="py-3 px-3">${escapeHtml(state.schools.find((s) => s.id === p.school_id)?.name)}</td>` : ''}
+                        <td class="py-3 px-3 font-mono font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
+                        <td class="py-3 px-3 text-right font-bold">${formatIDR(p.amount)}</td>
+                        <td class="py-3 px-3">${paymentNoteBadgeHtml(p.amount, targetAmt)}</td>
+                        <td class="py-3 px-3">${statusBadgeHtml(p.status)}</td>
+                      </tr>
+                    `;
+                  }).join('') || '<tr><td colspan="6" class="py-8 text-center text-slate-400">Tidak ada data pembayaran.</td></tr>'}
                 </tbody>
               </table>
             ` : `
@@ -2630,6 +2696,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     <th class="py-3 px-3 text-right">Total</th>
                     <th class="py-3 px-3 text-right">Terverifikasi</th>
                     <th class="py-3 px-3 text-right">Sisa</th>
+                    <th class="py-3 px-3">Keterangan Pembayaran</th>
                     <th class="py-3 px-3">Status</th>
                   </tr>
                 </thead>
@@ -2642,9 +2709,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                       <td class="py-3 px-3 text-right">${formatIDR(i.total_amount)}</td>
                       <td class="py-3 px-3 text-right text-emerald-700 font-semibold">${formatIDR(i.paid_amount)}</td>
                       <td class="py-3 px-3 text-right text-[#F28C28] font-bold">${formatIDR(i.remaining_amount)}</td>
+                      <td class="py-3 px-3">${paymentNoteBadgeHtml(i.paid_amount, i.total_amount)}</td>
                       <td class="py-3 px-3">${statusBadgeHtml(i.status)}</td>
                     </tr>
-                  `).join('') || '<tr><td colspan="7" class="py-8 text-center text-slate-400">Tidak ada data tagihan.</td></tr>'}
+                  `).join('') || '<tr><td colspan="8" class="py-8 text-center text-slate-400">Tidak ada data tagihan.</td></tr>'}
                 </tbody>
               </table>
             `}
