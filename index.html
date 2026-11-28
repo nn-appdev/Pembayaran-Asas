@@ -589,31 +589,39 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         }))
       ];
 
-      // Merge saved local payments + sheet Kolom O payments
+      // Merge saved local payments + sheet Kolom O payments (tanpa menimpa status pending yang belum diverifikasi Admin)
       const localPayments = (saved?.payments || []).filter((p) => !p.id.startsWith('pay-sheet-'));
       const sheetPayments = [];
       state.schools.forEach((sch, idx) => {
-        if ((sch.sheet_paid_amount || 0) > 0) {
-          sheetPayments.push({
-            id: `pay-sheet-${idx + 1}`,
-            school_id: sch.id,
-            invoice_id: `inv-sheet-${idx + 1}`,
-            bank_account_id: state.bankAccounts[0]?.id || 'bnk-bpd-jateng',
-            amount: sch.sheet_paid_amount,
-            transfer_date: now.slice(0, 10),
-            sender_name: `Bendahara ${sch.name}`,
-            sender_bank: 'Transfer Bank (Google Sheets Kolom O)',
-            proof_url: sch.sheet_proof_link || '',
-            drive_link: sch.sheet_proof_link || '',
-            proof_file_name: sch.sheet_proof_link ? 'Bukti Transfer (Kolom S)' : 'Tercatat di Kolom O',
-            proof_file_type: 'link/drive',
-            status: 'verified',
-            verified_by_name: 'Google Sheets Sync',
-            verified_at: now,
-            created_by: `usr-${sch.id}-admin`,
-            created_at: now,
-            updated_at: now
-          });
+        const sheetPaid = sch.sheet_paid_amount || 0;
+        if (sheetPaid > 0) {
+          const localAccounted = localPayments
+            .filter((p) => p.school_id === sch.id && (p.status === 'verified' || (p.status === 'pending' && p.synced_to_sheet)))
+            .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+          const extraSheetPaid = Math.max(0, sheetPaid - localAccounted);
+
+          if (extraSheetPaid > 0) {
+            sheetPayments.push({
+              id: `pay-sheet-${idx + 1}`,
+              school_id: sch.id,
+              invoice_id: `inv-sheet-${idx + 1}`,
+              bank_account_id: state.bankAccounts[0]?.id || 'bnk-bpd-jateng',
+              amount: extraSheetPaid,
+              transfer_date: now.slice(0, 10),
+              sender_name: `Bendahara ${sch.name}`,
+              sender_bank: 'Transfer Bank (Google Sheets Kolom O)',
+              proof_url: sch.sheet_proof_link || '',
+              drive_link: sch.sheet_proof_link || '',
+              proof_file_name: sch.sheet_proof_link ? 'Bukti Transfer (Kolom S)' : 'Tercatat di Kolom O',
+              proof_file_type: 'link/drive',
+              status: 'verified',
+              verified_by_name: 'Google Sheets Sync',
+              verified_at: now,
+              created_by: `usr-${sch.id}-admin`,
+              created_at: now,
+              updated_at: now
+            });
+          }
         }
       });
       state.payments = [...localPayments, ...sheetPayments];
@@ -1705,7 +1713,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         drive_link: driveFileUrl,
         proof_file_name: state.uploadedProof ? state.uploadedProof.name : 'Link Bukti Google Drive',
         proof_file_type: state.uploadedProof ? state.uploadedProof.type : 'link/drive',
-        status: syncedToSheet ? 'verified' : 'pending',
+        status: 'pending', // Wajib Menunggu Verifikasi hingga diterima & dicentang Super Admin
+        synced_to_sheet: syncedToSheet,
         replaces_payment_id: state.resubmitPaymentId || null,
         created_by: state.currentUser.id,
         created_at: now,
@@ -1713,29 +1722,35 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       };
 
       state.payments.unshift(pay);
-      if (syncedToSheet) {
-        state.invoices = state.invoices.map((i) => (i.id === inv.id ? recalculateInvoice(i) : i));
-      }
 
       recordAudit(
         state.resubmitPaymentId ? 'RESUBMIT_PAYMENT' : 'SUBMIT_PAYMENT',
         'payment',
         pay.id,
-        `Mengirim bukti pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number}${syncedToSheet ? ' (Tersinkron ke Drive, Kolom O & Kolom S)' : ''}`
+        `Mengirim bukti pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number} (Menunggu Verifikasi Admin${syncedToSheet ? ', bukti tersimpan di Drive/Sheet' : ''})`
       );
       pushNotification(
         state.currentUser.school_id,
-        syncedToSheet ? 'Pembayaran Tersimpan ke Sheet' : 'Pembayaran Berhasil Dikirim',
-        `Pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number} ${syncedToSheet ? 'telah dicatat di Kolom O & link bukti di Kolom S.' : 'sedang menunggu verifikasi.'}`,
-        'success'
+        'Pembayaran Menunggu Verifikasi',
+        `Bukti pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number} berhasil dikirim dan menunggu verifikasi Super Admin.`,
+        'info'
+      );
+      pushNotification(
+        null,
+        'Verifikasi Pembayaran Baru',
+        `${school.name} mengirim bukti pembayaran ${formatIDR(amount)} untuk ${inv.invoice_number}.`,
+        'warning',
+        'SUPER_ADMIN'
       );
       saveLocalState();
       state.uploadedProof = null;
       state.preselectedInvoiceId = '';
       state.resubmitPaymentId = null;
       showToast(
-        syncedToSheet ? 'Berhasil Terkirim ke Drive & Sheet' : 'Bukti Pembayaran Terkirim',
-        syncedToSheet ? 'Nominal masuk ke Kolom O dan link bukti ke Kolom S.' : 'Menunggu verifikasi Super Admin.',
+        'Bukti Pembayaran Terkirim',
+        syncedToSheet
+          ? 'Bukti tersimpan di Drive & Sheet. Status akan Terverifikasi / Lunas setelah dicentang Admin.'
+          : 'Menunggu verifikasi Super Admin agar berstatus Terverifikasi / Lunas.',
         'success'
       );
       navigateTo('transactions');
@@ -1921,7 +1936,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                       <td class="py-4 px-4 text-xs"><p class="font-semibold">${escapeHtml(p.sender_name)}</p><p class="text-slate-400">${escapeHtml(p.sender_bank)}</p></td>
                       <td class="py-4 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
                       <td class="py-4 px-4">
-                        ${statusBadgeHtml(p.status)}
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                          ${statusBadgeHtml(p.status)}
+                          ${p.status === 'verified' && inv?.status === 'paid' ? statusBadgeHtml('paid') : ''}
+                        </div>
                         ${p.status === 'rejected' && p.rejection_reason ? `<p class="text-[11px] text-rose-600 mt-1">${escapeHtml(p.rejection_reason)}</p>` : ''}
                       </td>
                       <td class="py-4 px-5 text-right whitespace-nowrap">
@@ -1958,22 +1976,35 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       p.updated_at = now;
 
       state.invoices = state.invoices.map((i) => (i.id === p.invoice_id ? recalculateInvoice(i) : i));
+      const updatedInv = state.invoices.find((i) => i.id === p.invoice_id);
+      const isNowPaid = decision === 'verified' && updatedInv?.status === 'paid';
+
       recordAudit(
         decision === 'verified' ? 'VERIFY_PAYMENT' : 'REJECT_PAYMENT',
         'payment',
         p.id,
-        decision === 'verified' ? `Menyetujui pembayaran ${formatIDR(p.amount)}` : `Menolak pembayaran ${formatIDR(p.amount)}: ${reason}`,
+        decision === 'verified'
+          ? `Menerima & memverifikasi pembayaran ${formatIDR(p.amount)}${isNowPaid ? ' (Tagihan LUNAS)' : ''}`
+          : `Menolak pembayaran ${formatIDR(p.amount)}: ${reason}`,
         p.school_id
       );
       pushNotification(
         p.school_id,
-        decision === 'verified' ? 'Pembayaran Diterima' : 'Pembayaran Ditolak',
-        decision === 'verified' ? `Pembayaran ${formatIDR(p.amount)} telah diverifikasi.` : `Pembayaran ${formatIDR(p.amount)} ditolak. Alasan: ${reason}`,
+        isNowPaid ? 'Pembayaran Diterima & Tagihan Lunas' : decision === 'verified' ? 'Pembayaran Diterima' : 'Pembayaran Ditolak',
+        decision === 'verified'
+          ? `Pembayaran ${formatIDR(p.amount)} telah diverifikasi oleh Admin.${isNowPaid ? ` Tagihan ${updatedInv?.invoice_number} kini berstatus LUNAS.` : ''}`
+          : `Pembayaran ${formatIDR(p.amount)} ditolak. Alasan: ${reason}`,
         decision === 'verified' ? 'success' : 'error'
       );
       saveLocalState();
       closeModal();
-      showToast(decision === 'verified' ? 'Pembayaran Diverifikasi' : 'Pembayaran Ditolak', 'Status transaksi telah diperbarui.', decision === 'verified' ? 'success' : 'warning');
+      showToast(
+        isNowPaid ? 'Terverifikasi & Lunas' : decision === 'verified' ? 'Pembayaran Diverifikasi' : 'Pembayaran Ditolak',
+        isNowPaid
+          ? `Pembayaran diterima. Tagihan ${updatedInv?.invoice_number} kini berstatus Lunas.`
+          : 'Status transaksi telah diperbarui.',
+        decision === 'verified' ? 'success' : 'warning'
+      );
       render();
     };
 
@@ -2044,14 +2075,25 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     const sch = state.schools.find((s) => s.id === p.school_id);
                     const inv = state.invoices.find((i) => i.id === p.invoice_id);
                     const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
-                    const hasProof = Boolean(linkUrl || p.proof_url);
+                    const hasProof = Boolean((p.proof_url && p.proof_url.trim()) || linkUrl);
                     return `
-                      <tr>
-                        <td class="py-3.5 px-5 text-xs"><p class="font-bold">${escapeHtml(sch?.name)}</p><p class="text-slate-400">NPSN ${escapeHtml(sch?.npsn)}</p></td>
+                      <tr class="hover:bg-slate-50/70">
+                        <td class="py-3.5 px-5">
+                          <p class="font-bold text-xs text-[#172B4D]">${escapeHtml(sch?.name || '-')}</p>
+                          <p class="text-[11px] text-slate-400">NPSN ${escapeHtml(sch?.npsn || '-')}</p>
+                        </td>
                         <td class="py-3.5 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
-                        <td class="py-3.5 px-4 text-xs">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</td>
+                        <td class="py-3.5 px-4 text-xs">
+                          <p class="font-semibold">${escapeHtml(p.sender_name)}</p>
+                          <p class="text-slate-400">${escapeHtml(p.sender_bank)} • ${formatDateID(p.transfer_date)}</p>
+                        </td>
                         <td class="py-3.5 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
-                        <td class="py-3.5 px-4">${statusBadgeHtml(p.status)}</td>
+                        <td class="py-3.5 px-4">
+                          <div class="flex items-center gap-1.5 flex-wrap">
+                            ${statusBadgeHtml(p.status)}
+                            ${p.status === 'verified' && inv?.status === 'paid' ? statusBadgeHtml('paid') : ''}
+                          </div>
+                        </td>
                         <td class="py-3.5 px-4 whitespace-nowrap">
                           ${hasProof ? `
                             <div class="inline-flex items-center gap-1.5">
@@ -2068,8 +2110,17 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                             </div>
                           ` : '<span class="text-xs text-slate-400">Belum ada</span>'}
                         </td>
-                        <td class="py-3.5 px-5 text-right">
-                          <button onclick="openVerifyModal('${p.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] text-white text-xs font-semibold">Periksa</button>
+                        <td class="py-3.5 px-5 text-right whitespace-nowrap">
+                          <div class="inline-flex items-center gap-1.5">
+                            ${p.status === 'pending' ? `
+                              <button onclick="processVerificationDecision('${p.id}', 'verified')"
+                                title="Centang Terima & Verifikasi Lunas"
+                                class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition">
+                                <i data-lucide="check-square" class="w-3.5 h-3.5"></i> Terima
+                              </button>
+                            ` : ''}
+                            <button onclick="openVerifyModal('${p.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold">Periksa</button>
+                          </div>
                         </td>
                       </tr>
                     `;
