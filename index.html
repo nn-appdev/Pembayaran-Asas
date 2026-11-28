@@ -2133,7 +2133,6 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   <th class="py-3.5 px-4">No. Tagihan</th>
                   <th class="py-3.5 px-4 text-right">Nominal</th>
                   <th class="py-3.5 px-4">Keterangan Pembayaran</th>
-                  <th class="py-3.5 px-4">Status</th>
                   <th class="py-3.5 px-5 text-right">Aksi</th>
                 </tr>
               </thead>
@@ -2147,13 +2146,6 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                       <td class="py-4 px-4 font-mono text-xs font-bold">${escapeHtml(inv?.invoice_number || '-')}</td>
                       <td class="py-4 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
                       <td class="py-4 px-4">${paymentNoteBadgeHtml(p.amount, targetAmt)}</td>
-                      <td class="py-4 px-4">
-                        <div class="flex items-center gap-1.5 flex-wrap">
-                          ${statusBadgeHtml(p.status)}
-                          ${p.status === 'verified' && inv?.status === 'paid' ? statusBadgeHtml('paid') : ''}
-                        </div>
-                        ${p.status === 'rejected' && p.rejection_reason ? `<p class="text-[11px] text-rose-600 mt-1 max-w-xs">${escapeHtml(p.rejection_reason)}</p>` : ''}
-                      </td>
                       <td class="py-4 px-5 text-right whitespace-nowrap">
                         <button onclick="viewPaymentProofModal('${p.id}')" class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50">Lihat Bukti</button>
                         ${p.status === 'rejected' ? `
@@ -2163,7 +2155,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                       </td>
                     </tr>
                   `;
-                }).join('') || '<tr><td colspan="6" class="py-10 text-center text-slate-400">Belum ada riwayat transaksi.</td></tr>'}
+                }).join('') || '<tr><td colspan="5" class="py-10 text-center text-slate-400">Belum ada riwayat transaksi.</td></tr>'}
               </tbody>
             </table>
           </div>
