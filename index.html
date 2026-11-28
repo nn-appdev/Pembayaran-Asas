@@ -112,9 +112,14 @@
       { name: 'SD MUHAMMADIYAH SUDAGARAN', npsn: '20331692' }
     ];
 
-    const GOOGLE_APPS_SCRIPT_CODE = `// EDU-PAY Google Apps Script Bridge (Kolom O & Kolom S + Google Drive)
+    const GOOGLE_APPS_SCRIPT_CODE = `// EDU-PAY Google Apps Script Bridge (Kolom O, Kolom S, Kolom U + Google Drive)
 const FOLDER_ID = '10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n';
 const TARGET_GID = 1667318443;
+
+function doGet() {
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, status: 'READY', targetGid: TARGET_GID }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
 
 function doPost(e) {
   const lock = LockService.getScriptLock();
@@ -151,6 +156,7 @@ function doPost(e) {
     const nextO = prevO + (Number(data.amount) || 0);
     cellO.setValue(nextO);
     if (fileUrl) sheet.getRange(targetRow, 19).setValue(fileUrl);
+    if (data.transferDate) sheet.getRange(targetRow, 21).setValue(data.transferDate);
     SpreadsheetApp.flush();
     return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, amountColO: nextO, fileUrl })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
@@ -450,6 +456,64 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       render();
     };
 
+    window.testGasConnection = async () => {
+      if (!state.gasWebhookUrl) {
+        showToast('URL Kosong', 'Masukkan URL Web App Apps Script terlebih dahulu.', 'error');
+        return;
+      }
+      try {
+        showToast('Menguji Koneksi', 'Menghubungi Google Apps Script...', 'info');
+        const res = await fetch(state.gasWebhookUrl, { method: 'GET', redirect: 'follow' });
+        const text = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          throw new Error('Respons bukan JSON. Pastikan Apps Script di-deploy dengan akses "Siapa saja (Anyone)".');
+        }
+        if (data && data.ok) {
+          showToast('Koneksi GAS Berhasil', `Web App siap (GID: ${data.targetGid || 1667318443}).`, 'success');
+        } else {
+          throw new Error(data?.error || 'Apps Script merespons error.');
+        }
+      } catch (err) {
+        showToast('Koneksi GAS Gagal', err.message || 'Periksa kembali izin & deployment Web App.', 'error');
+      }
+    };
+
+    const compressImageDataUrl = (dataUrl, mimeType) =>
+      new Promise((resolve) => {
+        if (!mimeType || !mimeType.startsWith('image/')) {
+          resolve({ base64: String(dataUrl).split(',')[1] || '', mimeType: mimeType || 'application/octet-stream' });
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 1400;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            if (width > height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.78);
+          resolve({ base64: compressed.split(',')[1] || '', mimeType: 'image/jpeg' });
+        };
+        img.onerror = () => {
+          resolve({ base64: String(dataUrl).split(',')[1] || '', mimeType });
+        };
+        img.src = dataUrl;
+      });
+
     // =========================================================================
     // 5. SERVER-SIDE CALCULATION & GOOGLE SHEETS SYNC (KOLOM B, C, N, O, S)
     // =========================================================================
@@ -509,7 +573,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           role: 'SUPER_ADMIN',
           school_id: null,
           is_active: true,
-          password_hash_dev: 'Admin123!',
+          password_hash_dev: 'kkgk2026',
           created_at: now
         },
         ...state.schools.map((sch) => ({
@@ -948,12 +1012,6 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     class="px-4 py-2.5 rounded-xl bg-[#F28C28] hover:bg-[#df7c1a] text-white text-xs font-semibold shadow-sm flex items-center gap-2 transition">
                     <i data-lucide="upload" class="w-4 h-4"></i> Bayar Tagihan
                   </button>
-                  ${state.currentUser.role === 'SCHOOL_ADMIN' ? `
-                    <button onclick="navigateTo('create_invoice')"
-                      class="px-4 py-2.5 rounded-xl bg-[#172B4D] hover:bg-[#223b66] text-white text-xs font-semibold flex items-center gap-2 transition">
-                      <i data-lucide="plus-circle" class="w-4 h-4"></i> Tagihan Baru
-                    </button>
-                  ` : ''}
                 </div>
               </div>
 
@@ -1309,11 +1367,6 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 <option value="archived" ${state.invoiceStatusFilter === 'archived' ? 'selected' : ''}>Arsip</option>
               </select>
             </div>
-            ${isSchoolAdmin ? `
-              <button onclick="navigateTo('create_invoice')" class="px-4 py-2.5 rounded-xl bg-[#172B4D] text-white text-sm font-semibold flex items-center justify-center gap-2">
-                <i data-lucide="plus-circle" class="w-4 h-4 text-[#F28C28]"></i> Tambah Tagihan
-              </button>
-            ` : ''}
           </div>
 
           <div class="bg-white rounded-3xl border border-slate-100 shadow-xs overflow-hidden">
@@ -1577,30 +1630,62 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         state.isSubmittingPayment = true;
         render();
         try {
-          const base64Body = state.uploadedProof ? (String(state.uploadedProof.url).split(',')[1] || '') : '';
-          const res = await fetch(state.gasWebhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              folderId: GOOGLE_DRIVE_FOLDER_ID,
-              npsn: school.npsn,
-              schoolName: school.name,
-              amount,
-              transferDate,
-              senderName,
-              senderBank,
-              driveLink: manualDriveLink || '',
-              fileName: state.uploadedProof ? state.uploadedProof.name : '',
-              mimeType: state.uploadedProof ? state.uploadedProof.type : '',
-              fileBase64: base64Body
-            })
+          let base64Body = '';
+          let finalMime = state.uploadedProof ? state.uploadedProof.type : '';
+          if (state.uploadedProof) {
+            const compressed = await compressImageDataUrl(state.uploadedProof.url, state.uploadedProof.type);
+            base64Body = compressed.base64;
+            finalMime = compressed.mimeType;
+          }
+
+          const payloadStr = JSON.stringify({
+            folderId: GOOGLE_DRIVE_FOLDER_ID,
+            npsn: school.npsn,
+            schoolName: school.name,
+            amount,
+            transferDate,
+            senderName,
+            senderBank,
+            driveLink: manualDriveLink || '',
+            fileName: state.uploadedProof ? state.uploadedProof.name : '',
+            mimeType: finalMime,
+            fileBase64: base64Body
           });
-          const result = await res.json();
-          if (!result.ok) throw new Error(result.error || 'Gagal menulis ke Google Sheets.');
-          driveFileUrl = result.fileUrl || driveFileUrl;
-          syncedToSheet = true;
+
+          try {
+            const res = await fetch(state.gasWebhookUrl, {
+              method: 'POST',
+              redirect: 'follow',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: payloadStr
+            });
+            const rawText = await res.text();
+            let result = null;
+            try {
+              result = JSON.parse(rawText);
+            } catch {
+              throw new Error('Respons Apps Script bukan JSON. Pastikan Web App di-deploy dengan akses "Siapa saja (Anyone)".');
+            }
+            if (!result.ok) throw new Error(result.error || 'Gagal menulis ke Google Sheets.');
+            driveFileUrl = result.fileUrl || driveFileUrl;
+            syncedToSheet = true;
+          } catch (corsErr) {
+            // Fallback mode no-cors agar request tetap terkirim ke GAS meski browser/iframe memblokir baca respons redirect
+            if (corsErr instanceof TypeError || String(corsErr.message || '').includes('Failed to fetch')) {
+              await fetch(state.gasWebhookUrl, {
+                method: 'POST',
+                mode: 'no-cors',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: payloadStr
+              });
+              syncedToSheet = true;
+              showToast('Terkirim ke Google Sheets', 'Data & bukti transfer dikirim (mode kompatibilitas). Cek Kolom O & S di spreadsheet.', 'info');
+            } else {
+              throw corsErr;
+            }
+          }
         } catch (err) {
-          showToast('Upload Drive Tertunda', `${err.message || 'Gagal menghubungi Apps Script.'} Data tetap disimpan di aplikasi.`, 'warning');
+          showToast('Gagal Kirim ke Spreadsheet', `${err.message || 'Gagal menghubungi Apps Script.'} Data disimpan sementara di browser.`, 'error');
         } finally {
           state.isSubmittingPayment = false;
         }
@@ -1950,6 +2035,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                     <th class="py-3.5 px-4">Pengirim</th>
                     <th class="py-3.5 px-4 text-right">Nominal</th>
                     <th class="py-3.5 px-4">Status</th>
+                    <th class="py-3.5 px-4">Lihat Bukti</th>
                     <th class="py-3.5 px-5 text-right">Aksi</th>
                   </tr>
                 </thead>
@@ -1957,6 +2043,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   ${list.map((p) => {
                     const sch = state.schools.find((s) => s.id === p.school_id);
                     const inv = state.invoices.find((i) => i.id === p.invoice_id);
+                    const linkUrl = p.drive_link || (p.proof_url && p.proof_url.startsWith('http') ? p.proof_url : '');
+                    const hasProof = Boolean(linkUrl || p.proof_url);
                     return `
                       <tr>
                         <td class="py-3.5 px-5 text-xs"><p class="font-bold">${escapeHtml(sch?.name)}</p><p class="text-slate-400">NPSN ${escapeHtml(sch?.npsn)}</p></td>
@@ -1964,12 +2052,28 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                         <td class="py-3.5 px-4 text-xs">${escapeHtml(p.sender_name)} (${escapeHtml(p.sender_bank)})</td>
                         <td class="py-3.5 px-4 text-right font-bold">${formatIDR(p.amount)}</td>
                         <td class="py-3.5 px-4">${statusBadgeHtml(p.status)}</td>
+                        <td class="py-3.5 px-4 whitespace-nowrap">
+                          ${hasProof ? `
+                            <div class="inline-flex items-center gap-1.5">
+                              <button onclick="viewPaymentProofModal('${p.id}')"
+                                class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-[#172B4D] text-xs font-semibold inline-flex items-center gap-1">
+                                <i data-lucide="eye" class="w-3.5 h-3.5 text-[#F28C28]"></i> Lihat Bukti
+                              </button>
+                              ${linkUrl ? `
+                                <a href="${escapeHtml(linkUrl)}" target="_blank" rel="noopener noreferrer" title="Buka di Google Drive"
+                                  class="p-1.5 rounded-lg bg-[#F4F6F9] hover:bg-slate-200 text-[#172B4D] inline-flex items-center">
+                                  <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+                                </a>
+                              ` : ''}
+                            </div>
+                          ` : '<span class="text-xs text-slate-400">Belum ada</span>'}
+                        </td>
                         <td class="py-3.5 px-5 text-right">
                           <button onclick="openVerifyModal('${p.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] text-white text-xs font-semibold">Periksa</button>
                         </td>
                       </tr>
                     `;
-                  }).join('') || '<tr><td colspan="6" class="py-10 text-center text-slate-400">Tidak ada transaksi pada kategori ini.</td></tr>'}
+                  }).join('') || '<tr><td colspan="7" class="py-10 text-center text-slate-400">Tidak ada transaksi pada kategori ini.</td></tr>'}
                 </tbody>
               </table>
             </div>
@@ -2571,6 +2675,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               class="px-5 py-2.5 rounded-xl bg-[#172B4D] text-white text-xs font-semibold shrink-0">
               Simpan URL
             </button>
+            <button onclick="testGasConnection()"
+              class="px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold shrink-0">
+              Tes Koneksi
+            </button>
           </div>
 
           <pre class="p-4 rounded-2xl bg-[#0F172A] text-slate-200 text-xs overflow-x-auto max-h-80 font-mono">${escapeHtml(GOOGLE_APPS_SCRIPT_CODE)}</pre>
@@ -2615,11 +2723,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         : [
             { id: 'dashboard', label: 'Dashboard', icon: 'layout-dashboard' },
             { id: 'invoices', label: 'Data Tagihan', icon: 'file-text' },
-            { id: 'create_invoice', label: 'Tambah Tagihan', icon: 'plus-circle' },
             { id: 'payment', label: 'Pembayaran', icon: 'credit-card' },
-            { id: 'transactions', label: 'Riwayat Transaksi', icon: 'history' },
-            { id: 'reports', label: 'Laporan', icon: 'bar-chart-3' },
-            { id: 'profile', label: 'Profil Sekolah', icon: 'building-2' }
+            { id: 'transactions', label: 'Riwayat Transaksi', icon: 'history' }
           ];
 
       let contentHtml = '';
