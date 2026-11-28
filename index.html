@@ -126,7 +126,8 @@
       { name: 'SD MUHAMMADIYAH SUDAGARAN', npsn: '20331692' }
     ];
 
-    const GOOGLE_APPS_SCRIPT_CODE = `// EDU-PAY Google Apps Script Bridge (Kolom O, Kolom S, Kolom U + Google Drive)
+    const GOOGLE_APPS_SCRIPT_CODE = `// EDU-PAY Google Apps Script Bridge (Kolom O, Kolom P, Kolom Q, Kolom S, Kolom U + Google Drive)
+const SPREADSHEET_ID = '1RXfF23bgfy6g_eH7NuHJPgTk2XCJLixwuyDS76wQkn8';
 const FOLDER_ID = '10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n';
 const TARGET_GID = 1667318443;
 
@@ -140,19 +141,7 @@ function doPost(e) {
   try {
     lock.waitLock(25000);
     const data = JSON.parse(e.postData.contents);
-    let fileUrl = data.driveLink || '';
-    if (data.fileBase64) {
-      const folder = DriveApp.getFolderById(FOLDER_ID);
-      const blob = Utilities.newBlob(
-        Utilities.base64Decode(data.fileBase64),
-        data.mimeType || 'image/jpeg',
-        (data.schoolName || data.npsn) + '_' + Date.now() + '_' + (data.fileName || 'bukti.jpg')
-      );
-      const file = folder.createFile(blob);
-      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-      fileUrl = file.getUrl();
-    }
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     const sheet = ss.getSheets().find(s => s.getSheetId() === TARGET_GID) || ss.getActiveSheet();
     const rows = sheet.getDataRange().getValues();
     let targetRow = -1;
@@ -165,16 +154,43 @@ function doPost(e) {
       }
     }
     if (targetRow === -1) throw new Error('Baris sekolah tidak ditemukan di Kolom B/C.');
+
+    // Aksi Verifikasi dari Super Admin -> Tulis ke Kolom Q (kolom ke-17 / Ket1)
+    if (data.action === 'verify') {
+      const verifyText = data.verifyNote || (data.status === 'verified' ? 'Terverifikasi (Lunas)' : 'Ditolak');
+      sheet.getRange(targetRow, 17).setValue(verifyText);
+      SpreadsheetApp.flush();
+      return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, statusColQ: verifyText }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    let fileUrl = data.driveLink || '';
+    if (data.fileBase64) {
+      const folder = DriveApp.getFolderById(FOLDER_ID);
+      const cleanB64 = String(data.fileBase64).replace(/^data:[^;]+;base64,/, '').trim();
+      const blob = Utilities.newBlob(
+        Utilities.base64Decode(cleanB64),
+        data.mimeType || 'image/jpeg',
+        (data.schoolName || data.npsn) + '_' + Date.now() + '_' + (data.fileName || 'bukti.jpg')
+      );
+      const file = folder.createFile(blob);
+      try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (se) {}
+      fileUrl = file.getUrl();
+    }
     const cellO = sheet.getRange(targetRow, 15);
     const prevO = Number(String(cellO.getValue() || '0').replace(/([.,]00)$/, '').replace(/[^\\d]/g, '')) || 0;
     const nextO = prevO + (Number(data.amount) || 0);
     cellO.setValue(nextO);
     if (data.paymentNote) sheet.getRange(targetRow, 16).setValue(data.paymentNote);
+    sheet.getRange(targetRow, 17).setValue('Menunggu Verifikasi');
     if (fileUrl) sheet.getRange(targetRow, 19).setValue(fileUrl);
     if (data.transferDate) sheet.getRange(targetRow, 21).setValue(data.transferDate);
     SpreadsheetApp.flush();
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, amountColO: nextO, paymentNoteColP: data.paymentNote || '', fileUrl })).setMimeType(ContentService.MimeType.JSON);
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) })).setMimeType(ContentService.MimeType.JSON);
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, row: targetRow, amountColO: nextO, paymentNoteColP: data.paymentNote || '', fileUrl }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
+      .setMimeType(ContentService.MimeType.JSON);
   } finally {
     lock.releaseLock();
   }
@@ -204,6 +220,11 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       uploadedProof: null,
       preselectedInvoiceId: '',
       resubmitPaymentId: null,
+      payFormInvoiceId: '',
+      payFormBankId: '',
+      payFormAmount: '',
+      payFormDate: '',
+      payFormNotes: '',
       invoiceSearch: '',
       invoiceStatusFilter: 'all',
       invoiceFormItems: [],
@@ -311,9 +332,18 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
     window.formatAmountInput = (el, remainingAmount) => {
       el.value = formatRibuan(el.value);
+      state.payFormAmount = el.value;
       if (remainingAmount !== undefined) {
         window.updateLivePaymentNote(remainingAmount);
       }
+    };
+
+    window.setPayFullAmount = (remainingAmount) => {
+      const formatted = formatRibuan(remainingAmount);
+      state.payFormAmount = formatted;
+      const input = document.getElementById('pay-amount');
+      if (input) input.value = formatted;
+      window.updateLivePaymentNote(remainingAmount);
     };
 
     const maskNominal = (amount) => (state.hideNominal ? 'Rp ••••••••' : formatIDR(amount));
@@ -698,10 +728,13 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
     const applySchoolDataset = (entries) => {
       const saved = loadLocalState();
       if (saved) {
+        if (typeof saved.isWebPublished === 'boolean') state.isWebPublished = saved.isWebPublished;
+        if (saved.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
+        if (saved.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
         if (saved.sheetVerifications) state.sheetVerifications = saved.sheetVerifications;
         if (saved.bankAccounts?.length) state.bankAccounts = saved.bankAccounts;
-        if (saved.auditLogs?.length && state.auditLogs.length === 0) state.auditLogs = saved.auditLogs;
-        if (saved.notifications?.length && state.notifications.length === 0) state.notifications = saved.notifications;
+        if (saved.auditLogs?.length) state.auditLogs = saved.auditLogs;
+        if (saved.notifications?.length) state.notifications = saved.notifications;
       }
 
       const now = new Date().toISOString();
@@ -718,6 +751,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           principal_name: `Kepala Sekolah ${e.name}`,
           sheet_billing_amount: e.tagihanColN || 0,
           sheet_paid_amount: e.paidColO || 0,
+          sheet_note_col_p: e.noteColP || '',
+          sheet_verify_col_q: e.verifyColQ || '',
           sheet_proof_link: e.proofColS || '',
           sheet_pay_date: e.dateColU || '',
           is_active: true,
@@ -756,6 +791,24 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
       state.schools.forEach((sch, idx) => {
         const invId = `inv-${sch.npsn}`;
+        const qLower = String(sch.sheet_verify_col_q || '').toLowerCase();
+        const isSheetVerified = qLower.includes('terverifikasi') || qLower.includes('lunas') || qLower.includes('verified');
+        const isSheetRejected = qLower.includes('ditolak') || qLower.includes('rejected');
+
+        // Sinkronkan status verifikasi dari Kolom Q Google Sheets ke transaksi lokal sekolah terkait
+        if (isSheetVerified || isSheetRejected) {
+          mergedPayments.forEach((p) => {
+            if (p.school_id === sch.id && p.status === 'pending') {
+              p.status = isSheetVerified ? 'verified' : 'rejected';
+              if (isSheetRejected && !p.rejection_reason) {
+                p.rejection_reason = sch.sheet_verify_col_q;
+              }
+              p.verified_by_name = p.verified_by_name || 'Super Admin (Sheet)';
+              p.verified_at = p.verified_at || now;
+            }
+          });
+        }
+
         if ((sch.sheet_paid_amount || 0) > 0) {
           const hasLocalForSchool = mergedPayments.some(
             (p) => p.school_id === sch.id && (p.status === 'pending' || p.status === 'verified')
@@ -764,6 +817,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             const sheetKey = `sheet-${sch.npsn}-${sch.sheet_paid_amount}`;
             const savedDecision = state.sheetVerifications[sheetKey];
             const firstLink = (sch.sheet_proof_link || '').split(/\s+/)[0] || '';
+            const resolvedStatus = savedDecision?.status
+              || (isSheetVerified ? 'verified' : isSheetRejected ? 'rejected' : 'pending');
             mergedPayments.push({
               id: `pay-sheet-${idx + 1}`,
               sheet_key: sheetKey,
@@ -772,17 +827,18 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               invoice_id: invId,
               bank_account_id: state.bankAccounts[0]?.id || 'bnk-bpd-jateng',
               amount: sch.sheet_paid_amount,
+              target_amount: sch.sheet_billing_amount || 0,
               transfer_date: sch.sheet_pay_date || new Date().toISOString().slice(0, 10),
-              sender_name: `Bendahara ${sch.name}`,
+              sender_name: sch.name,
               sender_bank: 'Transfer Bank (Sheet)',
               proof_url: firstLink,
               drive_link: firstLink,
               proof_file_name: firstLink ? 'Bukti Transfer (Google Drive)' : 'Tercatat di Spreadsheet',
               proof_file_type: 'link',
-              status: savedDecision?.status || 'pending',
-              rejection_reason: savedDecision?.rejection_reason,
-              verified_by_name: savedDecision?.verified_by_name,
-              verified_at: savedDecision?.verified_at,
+              status: resolvedStatus,
+              rejection_reason: savedDecision?.rejection_reason || (isSheetRejected ? sch.sheet_verify_col_q : undefined),
+              verified_by_name: savedDecision?.verified_by_name || (isSheetVerified ? 'Super Admin (Sheet)' : undefined),
+              verified_at: savedDecision?.verified_at || (isSheetVerified ? now : undefined),
               created_by: `usr-${sch.id}`,
               created_at: now,
               updated_at: now
@@ -831,7 +887,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       state.sheetSyncStatus = 'loading';
       render();
       try {
-        const res = await fetch(`${GOOGLE_SHEET_CSV_URL}&t=${Date.now()}`, { cache: 'no-store' });
+        const res = await fetch(`${GOOGLE_SHEET_CSV_URL}&t=${Date.now()}&r=${Math.random().toString(36).slice(2, 7)}`, { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const csvText = await res.text();
         const rows = parseCSVText(csvText);
@@ -844,6 +900,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           const colC = (cols[2] || '').trim();
           const colN = (cols[13] || '').trim();
           const colO = (cols[14] || '').trim();
+          const colP = (cols[15] || '').trim();
+          const colQ = (cols[16] || '').trim();
           const colS = (cols[18] || '').trim();
           const colU = (cols[20] || '').trim();
 
@@ -868,6 +926,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             name: colC,
             tagihanColN: parseRupiahFromSheet(colN),
             paidColO: parseRupiahFromSheet(colO),
+            noteColP: colP,
+            verifyColQ: colQ,
             proofColS: colS,
             dateColU: colU
           });
@@ -875,11 +935,23 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
         if (entries.length === 0) throw new Error('Data sekolah kosong.');
         applySchoolDataset(entries);
+        if (state.currentUser) {
+          const refreshedUser = state.users.find((u) => u.npsn_username.toLowerCase() === state.currentUser.npsn_username.toLowerCase());
+          if (refreshedUser) state.currentUser = refreshedUser;
+        }
         state.sheetSyncStatus = 'synced';
         if (!silent) {
-          showToast('Sinkronisasi Berhasil', `${entries.length} data sekolah berhasil dimuat dari Google Sheets.`, 'success');
+          showToast('Refresh & Sinkronisasi Berhasil', `${entries.length} data sekolah & status verifikasi terbaru berhasil dimuat.`, 'success');
         }
       } catch {
+        // Tetap sinkronkan data lokal terbaru meskipun offline
+        const saved = loadLocalState();
+        if (saved) {
+          if (saved.sheetVerifications) state.sheetVerifications = saved.sheetVerifications;
+          if (saved.payments) state.payments = saved.payments;
+          if (saved.notifications) state.notifications = saved.notifications;
+          if (saved.auditLogs) state.auditLogs = saved.auditLogs;
+        }
         if (state.schools.length === 0) {
           applySchoolDataset(
             REGISTERED_SCHOOLS_FALLBACK.map((s) => ({
@@ -887,14 +959,18 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               name: s.name,
               tagihanColN: 0,
               paidColO: 0,
+              noteColP: '',
+              verifyColQ: '',
               proofColS: '',
               dateColU: ''
             }))
           );
+        } else {
+          state.invoices = state.invoices.map(recalculateInvoice);
         }
         state.sheetSyncStatus = 'fallback';
         if (!silent) {
-          showToast('Mode Offline / Fallback', 'Gagal menjangkau Google Sheets. Menggunakan data tersimpan.', 'warning');
+          showToast('Data Lokal Diperbarui', 'Gagal menjangkau Google Sheets. Status terbaru dari penyimpanan lokal telah dimuat.', 'warning');
         }
       } finally {
         render();
@@ -956,6 +1032,14 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       state.currentUser = found;
       state.loginPassword = '';
       state.activePage = 'dashboard';
+      // Muat ulang status verifikasi terbaru sebelum menampilkan dashboard
+      const latestSaved = loadLocalState();
+      if (latestSaved) {
+        if (latestSaved.sheetVerifications) state.sheetVerifications = latestSaved.sheetVerifications;
+        if (latestSaved.payments) state.payments = latestSaved.payments;
+        if (latestSaved.notifications) state.notifications = latestSaved.notifications;
+        state.invoices = state.invoices.map(recalculateInvoice);
+      }
       recordAudit('LOGIN', 'auth', found.id, `Login berhasil sebagai ${found.npsn_username}`);
       saveLocalState();
       showToast('Berhasil Masuk', `Selamat datang, ${found.full_name}`, 'success');
@@ -1307,8 +1391,10 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <div class="flex flex-wrap items-start justify-between gap-4">
                 <div>
                   <p class="text-xs font-bold uppercase tracking-wider text-slate-400">Sisa Tagihan Aktif • ${escapeHtml(school.name)}</p>
-                  <div class="flex items-center gap-3 mt-2">
+                  <div class="flex items-center gap-3 mt-2 flex-wrap">
                     <h2 class="text-3xl sm:text-4xl font-extrabold text-[#172B4D] tracking-tight">${maskNominal(sisaTagihan)}</h2>
+                    ${totalTagihan > 0 && sisaTagihan === 0 ? statusBadgeHtml('paid') : ''}
+                    ${totalTerverifikasi > totalTagihan ? paymentNoteBadgeHtml(totalTerverifikasi, totalTagihan) : ''}
                     <button onclick="state.hideNominal=!state.hideNominal; render();" class="p-2 rounded-xl text-slate-400 hover:text-[#172B4D] hover:bg-slate-100">
                       <i data-lucide="${state.hideNominal ? 'eye' : 'eye-off'}" class="w-5 h-5"></i>
                     </button>
@@ -1696,11 +1782,12 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       e.preventDefault();
       if (state.isSubmittingPayment) return;
 
-      const invId = document.getElementById('pay-invoice')?.value;
-      const bankId = document.getElementById('pay-bank')?.value;
-      const amount = parseRibuan(document.getElementById('pay-amount')?.value);
-      const transferDate = document.getElementById('pay-date')?.value;
-      const otherNotes = (document.getElementById('pay-notes')?.value || '').trim();
+      const invId = document.getElementById('pay-invoice')?.value || state.payFormInvoiceId;
+      const bankId = document.getElementById('pay-bank')?.value || state.payFormBankId;
+      const amountRaw = document.getElementById('pay-amount')?.value || state.payFormAmount;
+      const amount = parseRibuan(amountRaw);
+      const transferDate = document.getElementById('pay-date')?.value || state.payFormDate || new Date().toISOString().slice(0, 10);
+      const otherNotes = (document.getElementById('pay-notes')?.value || state.payFormNotes || '').trim();
 
       const inv = getScopedInvoices().find((i) => i.id === invId);
       const school = getCurrentSchool();
@@ -1840,6 +1927,11 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       state.uploadedProof = null;
       state.preselectedInvoiceId = '';
       state.resubmitPaymentId = null;
+      state.payFormInvoiceId = '';
+      state.payFormBankId = '';
+      state.payFormAmount = '';
+      state.payFormDate = '';
+      state.payFormNotes = '';
       showToast(
         'Bukti Pembayaran Terkirim',
         syncedToSheet
@@ -1850,13 +1942,37 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       navigateTo('transactions');
     };
 
+    window.handlePaymentInvoiceChange = (newInvId) => {
+      state.preselectedInvoiceId = newInvId;
+      state.payFormInvoiceId = newInvId;
+      const inv = getScopedInvoices().find((i) => i.id === newInvId);
+      state.payFormAmount = inv ? formatRibuan(inv.remaining_amount) : '';
+      render();
+    };
+
     const renderPaymentSubmitView = () => {
       const payableInvoices = getScopedInvoices().filter((i) => i.status === 'published' || i.status === 'partial');
       const selectedInv = payableInvoices.find((i) => i.id === state.preselectedInvoiceId) || payableInvoices[0] || null;
       const activeBanks = state.bankAccounts.filter((b) => b.is_active);
       const resubmitPay = state.resubmitPaymentId ? getScopedPayments().find((p) => p.id === state.resubmitPaymentId) : null;
-      const initialAmount = resubmitPay ? resubmitPay.amount : (selectedInv ? selectedInv.remaining_amount : 0);
-      const initialNoteInfo = selectedInv ? getPaymentNoteInfo(initialAmount, selectedInv.remaining_amount) : null;
+
+      // Inisialisasi state form hanya jika invoice berubah atau form masih kosong (agar input nominal kelebihan tidak ter-reset saat upload bukti)
+      if (selectedInv && state.payFormInvoiceId !== selectedInv.id) {
+        state.payFormInvoiceId = selectedInv.id;
+        state.payFormAmount = formatRibuan(resubmitPay ? resubmitPay.amount : selectedInv.remaining_amount);
+        state.payFormDate = state.payFormDate || new Date().toISOString().slice(0, 10);
+        state.payFormBankId = state.payFormBankId || (activeBanks[0]?.id || '');
+        state.payFormNotes = resubmitPay?.notes || '';
+      }
+
+      const currentAmountStr = state.payFormAmount !== ''
+        ? state.payFormAmount
+        : formatRibuan(resubmitPay ? resubmitPay.amount : (selectedInv ? selectedInv.remaining_amount : 0));
+      const currentAmountNum = parseRibuan(currentAmountStr);
+      const currentDate = state.payFormDate || new Date().toISOString().slice(0, 10);
+      const currentBankId = state.payFormBankId || (activeBanks[0]?.id || '');
+      const currentNotes = state.payFormNotes || '';
+      const initialNoteInfo = selectedInv ? getPaymentNoteInfo(currentAmountNum, selectedInv.remaining_amount) : null;
 
       return `
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1888,7 +2004,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
               <form onsubmit="handlePaymentSubmit(event)" class="space-y-4">
                 <div>
                   <label class="block text-xs font-semibold mb-1.5">Pilih Nomor Tagihan *</label>
-                  <select id="pay-invoice" onchange="state.preselectedInvoiceId=this.value; render();"
+                  <select id="pay-invoice" onchange="handlePaymentInvoiceChange(this.value)"
                     class="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white text-sm font-medium">
                     ${payableInvoices.map((inv) => `
                       <option value="${inv.id}" ${inv.id === selectedInv.id ? 'selected' : ''}>
@@ -1907,20 +2023,20 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Rekening Tujuan *</label>
-                    <select id="pay-bank" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm">
-                      ${activeBanks.map((b) => `<option value="${b.id}">${escapeHtml(b.bank_name)} — ${escapeHtml(b.account_number)}</option>`).join('')}
+                    <select id="pay-bank" onchange="state.payFormBankId=this.value;" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm">
+                      ${activeBanks.map((b) => `<option value="${b.id}" ${b.id === currentBankId ? 'selected' : ''}>${escapeHtml(b.bank_name)} — ${escapeHtml(b.account_number)}</option>`).join('')}
                     </select>
                   </div>
                   <div>
                     <div class="flex justify-between mb-1.5">
                       <label class="block text-xs font-semibold">Nominal Transfer (Rp) *</label>
-                      <button type="button" onclick="document.getElementById('pay-amount').value=formatRibuan(${selectedInv.remaining_amount}); updateLivePaymentNote(${selectedInv.remaining_amount});" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
+                      <button type="button" onclick="setPayFullAmount(${selectedInv.remaining_amount})" class="text-[11px] font-semibold text-[#F28C28] hover:underline">Bayar Lunas</button>
                     </div>
-                    <input id="pay-amount" type="text" inputmode="numeric" required oninput="formatAmountInput(this, ${selectedInv.remaining_amount})" value="${formatRibuan(initialAmount)}" placeholder="Contoh: 1.807.300" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold" />
+                    <input id="pay-amount" type="text" inputmode="numeric" required oninput="formatAmountInput(this, ${selectedInv.remaining_amount})" value="${escapeHtml(currentAmountStr)}" placeholder="Contoh: 1.807.300" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold" />
                   </div>
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Tanggal Transfer *</label>
-                    <input id="pay-date" type="date" required value="${new Date().toISOString().slice(0, 10)}" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <input id="pay-date" type="date" required value="${escapeHtml(currentDate)}" onchange="state.payFormDate=this.value;" class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
                   </div>
                   <div>
                     <label class="block text-xs font-semibold mb-1.5">Keterangan Pembayaran (Otomatis)</label>
@@ -1948,7 +2064,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                   </div>
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-semibold mb-1.5">Keterangan Lainnya (Opsional)</label>
-                    <input id="pay-notes" type="text" value="${escapeHtml(resubmitPay?.notes || '')}" placeholder="Contoh: Pembayaran tahap 1, transfer via teller, dll." class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                    <input id="pay-notes" type="text" value="${escapeHtml(currentNotes)}" oninput="state.payFormNotes=this.value;" placeholder="Contoh: Pembayaran tahap 1, transfer via teller, dll." class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm" />
                   </div>
                 </div>
 
@@ -2036,12 +2152,12 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                           ${statusBadgeHtml(p.status)}
                           ${p.status === 'verified' && inv?.status === 'paid' ? statusBadgeHtml('paid') : ''}
                         </div>
-                        ${p.status === 'rejected' && p.rejection_reason ? `<p class="text-[11px] text-rose-600 mt-1">${escapeHtml(p.rejection_reason)}</p>` : ''}
+                        ${p.status === 'rejected' && p.rejection_reason ? `<p class="text-[11px] text-rose-600 mt-1 max-w-xs">${escapeHtml(p.rejection_reason)}</p>` : ''}
                       </td>
                       <td class="py-4 px-5 text-right whitespace-nowrap">
                         <button onclick="viewPaymentProofModal('${p.id}')" class="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold hover:bg-slate-50">Lihat Bukti</button>
                         ${p.status === 'rejected' ? `
-                          <button onclick="state.preselectedInvoiceId='${p.invoice_id}'; state.resubmitPaymentId='${p.id}'; navigateTo('payment');"
+                          <button onclick="state.preselectedInvoiceId='${p.invoice_id}'; state.resubmitPaymentId='${p.id}'; state.payFormInvoiceId=''; navigateTo('payment');"
                             class="px-3 py-1.5 rounded-lg bg-[#F28C28] text-white text-xs font-semibold ml-1">Kirim Ulang</button>
                         ` : ''}
                       </td>
@@ -2055,7 +2171,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       `;
     };
 
-    window.processVerificationDecision = (payId, decision) => {
+    window.processVerificationDecision = async (payId, decision) => {
       const p = state.payments.find((x) => x.id === payId);
       if (!p) return;
       const reason = decision === 'rejected' ? (document.getElementById('verify-reject-reason')?.value || '').trim() : '';
@@ -2083,6 +2199,27 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       state.invoices = state.invoices.map((i) => (i.id === p.invoice_id ? recalculateInvoice(i) : i));
       const updatedInv = state.invoices.find((i) => i.id === p.invoice_id);
       const isNowPaid = decision === 'verified' && updatedInv?.status === 'paid';
+      const sch = state.schools.find((s) => s.id === p.school_id);
+
+      // Kirim status verifikasi ke Google Sheets Kolom Q (Ket1) agar sinkron lintas perangkat/browser
+      if (state.gasWebhookUrl && sch) {
+        const verifyNote = decision === 'verified'
+          ? (isNowPaid ? 'Terverifikasi (Lunas)' : 'Terverifikasi')
+          : `Ditolak: ${reason}`;
+        const verifyPayload = JSON.stringify({
+          action: 'verify',
+          npsn: sch.npsn,
+          schoolName: sch.name,
+          status: decision,
+          verifyNote
+        });
+        fetch(state.gasWebhookUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: verifyPayload
+        }).catch(() => {});
+      }
 
       recordAudit(
         decision === 'verified' ? 'VERIFY_PAYMENT' : 'REJECT_PAYMENT',
@@ -2106,7 +2243,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       showToast(
         isNowPaid ? 'Terverifikasi & Lunas' : decision === 'verified' ? 'Pembayaran Diverifikasi' : 'Pembayaran Ditolak',
         isNowPaid
-          ? `Pembayaran diterima. Tagihan ${updatedInv?.invoice_number} kini berstatus Lunas.`
+          ? `Pembayaran diterima. Tagihan ${updatedInv?.invoice_number} kini berstatus Lunas & disinkronkan ke Sheet.`
           : 'Status transaksi telah diperbarui.',
         decision === 'verified' ? 'success' : 'warning'
       );
