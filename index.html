@@ -178,6 +178,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       currentUser: null,
       activePage: 'dashboard',
       mobileMenuOpen: false,
+      notifOpen: false,
       hideNominal: false,
       loginUsername: '',
       loginPassword: '',
@@ -198,6 +199,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       reportSearch: '',
       reportSort: 'date_desc',
       auditSearch: '',
+      sheetVerifications: {},
       schools: [],
       users: [],
       bankAccounts: [
@@ -422,19 +424,31 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
     };
 
     const saveLocalState = () => {
+      const buildPayload = (stripHeavyProofs) =>
+        JSON.stringify({
+          bankAccounts: state.bankAccounts,
+          customInvoices: state.invoices.filter((i) => !i.id.startsWith('inv-sheet-')),
+          payments: stripHeavyProofs
+            ? state.payments.map((p) =>
+                p.proof_url && p.proof_url.startsWith('data:') && p.proof_url.length > 60000
+                  ? { ...p, proof_url: p.drive_link || '' }
+                  : p
+              )
+            : state.payments,
+          sheetVerifications: state.sheetVerifications || {},
+          auditLogs: state.auditLogs.slice(0, 100),
+          notifications: state.notifications.slice(0, 50)
+        });
+
       try {
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({
-            bankAccounts: state.bankAccounts,
-            customInvoices: state.invoices.filter((i) => !i.id.startsWith('inv-sheet-')),
-            payments: state.payments,
-            auditLogs: state.auditLogs.slice(0, 100),
-            notifications: state.notifications.slice(0, 50)
-          })
-        );
+        localStorage.setItem(STORAGE_KEY, buildPayload(false));
       } catch {
-        // Ignore storage quota errors
+        // Fallback jika gambar base64 melebihi kuota localStorage agar transaksi tetap tersimpan ke Super Admin
+        try {
+          localStorage.setItem(STORAGE_KEY, buildPayload(true));
+        } catch {
+          // Ignore storage quota errors
+        }
       }
     };
 
@@ -542,6 +556,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       if (saved?.bankAccounts?.length) state.bankAccounts = saved.bankAccounts;
       if (saved?.auditLogs?.length) state.auditLogs = saved.auditLogs;
       if (saved?.notifications?.length) state.notifications = saved.notifications;
+      if (saved?.sheetVerifications) state.sheetVerifications = { ...saved.sheetVerifications, ...state.sheetVerifications };
 
       const now = new Date().toISOString();
       state.schools = entries.map((e, idx) => {
@@ -558,6 +573,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           sheet_billing_amount: e.colN || 0,
           sheet_paid_amount: e.colO || 0,
           sheet_proof_link: e.colS || '',
+          sheet_status_note: e.colR || '',
+          sheet_transfer_date: e.colU || '',
           is_active: true,
           created_at: now,
           updated_at: now
@@ -589,38 +606,75 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         }))
       ];
 
-      // Merge saved local payments + sheet Kolom O payments (tanpa menimpa status pending yang belum diverifikasi Admin)
-      const localPayments = (saved?.payments || []).filter((p) => !p.id.startsWith('pay-sheet-'));
+      // Gabungkan transaksi lokal (dari localStorage & memori) tanpa menghilangkan transaksi yang sedang menunggu verifikasi
+      const mergedLocalMap = new Map();
+      (saved?.payments || [])
+        .filter((p) => !p.id.startsWith('pay-sheet-'))
+        .forEach((p) => mergedLocalMap.set(p.id, p));
+      (state.payments || [])
+        .filter((p) => !p.id.startsWith('pay-sheet-'))
+        .forEach((p) => mergedLocalMap.set(p.id, p));
+      const localPayments = Array.from(mergedLocalMap.values());
+
+      // Transaksi dari Google Sheets (Kolom O & S) masuk sebagai 'pending' (Menunggu Verifikasi) hingga dicentang Admin
       const sheetPayments = [];
       state.schools.forEach((sch, idx) => {
         const sheetPaid = sch.sheet_paid_amount || 0;
         if (sheetPaid > 0) {
           const localAccounted = localPayments
-            .filter((p) => p.school_id === sch.id && (p.status === 'verified' || (p.status === 'pending' && p.synced_to_sheet)))
+            .filter((p) => p.school_id === sch.id && (p.status === 'verified' || p.status === 'pending'))
             .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
           const extraSheetPaid = Math.max(0, sheetPaid - localAccounted);
 
           if (extraSheetPaid > 0) {
+            const sheetKey = `${sch.npsn}:${sheetPaid}`;
+            const savedDecision = state.sheetVerifications?.[sheetKey];
+            const sheetNoteLower = String(sch.sheet_status_note || '').toLowerCase();
+            const isSheetMarkedVerified =
+              savedDecision?.status === 'verified' ||
+              sheetNoteLower.includes('lunas') ||
+              sheetNoteLower.includes('terverifikasi');
+            const status = savedDecision?.status || (isSheetMarkedVerified ? 'verified' : 'pending');
+
             sheetPayments.push({
               id: `pay-sheet-${idx + 1}`,
+              sheet_key: sheetKey,
               school_id: sch.id,
               invoice_id: `inv-sheet-${idx + 1}`,
               bank_account_id: state.bankAccounts[0]?.id || 'bnk-bpd-jateng',
               amount: extraSheetPaid,
-              transfer_date: now.slice(0, 10),
+              transfer_date: sch.sheet_transfer_date || now.slice(0, 10),
               sender_name: `Bendahara ${sch.name}`,
               sender_bank: 'Transfer Bank (Google Sheets Kolom O)',
               proof_url: sch.sheet_proof_link || '',
               drive_link: sch.sheet_proof_link || '',
               proof_file_name: sch.sheet_proof_link ? 'Bukti Transfer (Kolom S)' : 'Tercatat di Kolom O',
               proof_file_type: 'link/drive',
-              status: 'verified',
-              verified_by_name: 'Google Sheets Sync',
-              verified_at: now,
+              status,
+              rejection_reason: savedDecision?.rejection_reason,
+              verified_by_name: status === 'verified' ? (savedDecision?.verified_by_name || 'Administrator Pusat') : null,
+              verified_at: status === 'verified' ? (savedDecision?.verified_at || now) : null,
               created_by: `usr-${sch.id}-admin`,
               created_at: now,
               updated_at: now
             });
+
+            // Pastikan Super Admin mendapat pemberitahuan untuk setiap pembayaran sheet yang menunggu verifikasi
+            if (status === 'pending') {
+              const notifId = `not-sheet-${sch.npsn}-${sheetPaid}`;
+              if (!state.notifications.some((n) => n.id === notifId)) {
+                state.notifications.unshift({
+                  id: notifId,
+                  school_id: null,
+                  target_role: 'SUPER_ADMIN',
+                  title: 'Verifikasi Pembayaran Baru',
+                  message: `${sch.name} telah mengirim pembayaran ${formatIDR(extraSheetPaid)} (Kolom O). Menunggu verifikasi Admin.`,
+                  type: 'warning',
+                  is_read: false,
+                  created_at: now
+                });
+              }
+            }
           }
         }
       });
@@ -675,7 +729,9 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           const colC = (cols[2] || '').trim();
           const colN = parseRupiahFromSheet(cols[13]);
           const colO = parseRupiahFromSheet(cols[14]);
+          const colR = (cols[17] || '').trim();
           const colS = (cols[18] || '').trim();
+          const colU = (cols[20] || '').trim();
 
           if (!colB || !colC) continue;
           const lb = colB.toLowerCase();
@@ -683,7 +739,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           if (lb === 'npsn' || lb.includes('password') || lc.includes('nama sekolah') || lc === 'username') continue;
           if (seen.has(lc)) continue;
           seen.add(lc);
-          entries.push({ npsn: colB, name: colC, colN, colO, colS });
+          entries.push({ npsn: colB, name: colC, colN, colO, colR, colS, colU });
         }
 
         if (entries.length === 0) throw new Error('Data sekolah tidak ditemukan.');
@@ -1975,6 +2031,15 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       p.verified_at = now;
       p.updated_at = now;
 
+      if (p.sheet_key) {
+        state.sheetVerifications[p.sheet_key] = {
+          status: decision,
+          rejection_reason: decision === 'rejected' ? reason : undefined,
+          verified_by_name: state.currentUser.full_name,
+          verified_at: now
+        };
+      }
+
       state.invoices = state.invoices.map((i) => (i.id === p.invoice_id ? recalculateInvoice(i) : i));
       const updatedInv = state.invoices.find((i) => i.id === p.invoice_id);
       const isNowPaid = decision === 'verified' && updatedInv?.status === 'paid';
@@ -2758,6 +2823,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       const isSuper = state.currentUser.role === 'SUPER_ADMIN';
       const school = getCurrentSchool();
       const pendingBadge = state.payments.filter((p) => p.status === 'pending').length;
+      const scopedNotifs = getScopedNotifications();
+      const unreadNotifs = scopedNotifs.filter((n) => !n.is_read).length;
 
       const navItems = isSuper
         ? [
@@ -2843,9 +2910,12 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 </div>
                 <nav class="flex-1 p-3 space-y-1 overflow-y-auto">
                   ${navItems.map((item) => `
-                    <button onclick="navigateTo('${item.id}')" class="w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-medium ${state.activePage === item.id ? 'bg-[#172B4D] text-white' : 'text-slate-600'}">
-                      <i data-lucide="${item.icon}" class="w-4 h-4 ${state.activePage === item.id ? 'text-[#F28C28]' : 'text-slate-400'}"></i>
-                      ${item.label}
+                    <button onclick="navigateTo('${item.id}')" class="w-full flex items-center justify-between px-3.5 py-3 rounded-xl text-sm font-medium ${state.activePage === item.id ? 'bg-[#172B4D] text-white' : 'text-slate-600'}">
+                      <span class="flex items-center gap-3">
+                        <i data-lucide="${item.icon}" class="w-4 h-4 ${state.activePage === item.id ? 'text-[#F28C28]' : 'text-slate-400'}"></i>
+                        ${item.label}
+                      </span>
+                      ${item.badge ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#F28C28] text-white">${item.badge}</span>` : ''}
                     </button>
                   `).join('')}
                 </nav>
@@ -2873,6 +2943,46 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                 </div>
               </div>
               <div class="flex items-center gap-2">
+                <!-- Notification Bell -->
+                <div class="relative">
+                  <button onclick="state.notifOpen = !state.notifOpen; render();" title="Notifikasi"
+                    class="relative p-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-[#172B4D] transition">
+                    <i data-lucide="bell" class="w-4 h-4"></i>
+                    ${unreadNotifs > 0 || (isSuper && pendingBadge > 0) ? `
+                      <span class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#F28C28] text-white text-[10px] font-bold flex items-center justify-center">
+                        ${Math.max(unreadNotifs, isSuper ? pendingBadge : 0)}
+                      </span>
+                    ` : ''}
+                  </button>
+                  ${state.notifOpen ? `
+                    <div class="fixed inset-0 z-30" onclick="state.notifOpen=false; render();"></div>
+                    <div class="absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-slate-100 z-40 overflow-hidden">
+                      <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+                        <span class="font-bold text-xs text-[#172B4D]">Notifikasi (${unreadNotifs})</span>
+                        <button onclick="state.notifications.forEach(n=>{ if(${isSuper} ? (n.school_id===null || n.target_role==='SUPER_ADMIN') : n.school_id===state.currentUser.school_id) n.is_read=true; }); saveLocalState(); render();"
+                          class="text-[11px] font-semibold text-[#F28C28] hover:underline">Tandai dibaca</button>
+                      </div>
+                      ${isSuper && pendingBadge > 0 ? `
+                        <button onclick="state.notifOpen=false; navigateTo('verification');"
+                          class="w-full px-4 py-3 bg-orange-50 hover:bg-orange-100/80 border-b border-orange-100 text-left flex items-center justify-between gap-2 transition">
+                          <span class="text-xs font-bold text-[#D97706]">${pendingBadge} pembayaran menunggu verifikasi</span>
+                          <span class="text-[11px] font-bold text-[#172B4D]">Buka →</span>
+                        </button>
+                      ` : ''}
+                      <div class="max-h-72 overflow-y-auto divide-y divide-slate-100">
+                        ${scopedNotifs.slice(0, 10).map((n) => `
+                          <div class="p-3.5 text-xs ${n.is_read ? 'bg-white' : 'bg-blue-50/40'}">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="font-bold text-[#172B4D]">${escapeHtml(n.title)}</span>
+                              <span class="text-[10px] text-slate-400">${formatDateID(n.created_at)}</span>
+                            </div>
+                            <p class="text-slate-600 mt-1 leading-relaxed">${escapeHtml(n.message)}</p>
+                          </div>
+                        `).join('') || '<p class="p-6 text-center text-xs text-slate-400">Belum ada notifikasi.</p>'}
+                      </div>
+                    </div>
+                  ` : ''}
+                </div>
                 <button onclick="syncGoogleSheetData(false)" title="Sinkronkan Google Sheets"
                   class="px-3 py-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-xs font-semibold text-[#172B4D] flex items-center gap-1.5">
                   <i data-lucide="refresh-cw" class="w-3.5 h-3.5 ${state.sheetSyncStatus === 'loading' ? 'animate-spin text-[#F28C28]' : ''}"></i>
@@ -2917,6 +3027,27 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
     window.addEventListener('DOMContentLoaded', () => {
       syncGoogleSheetData(true);
+    });
+
+    // Sinkronisasi otomatis antar-tab browser (misal: Tab Sekolah mengirim bukti -> Tab Super Admin langsung muncul notifikasi)
+    window.addEventListener('storage', (ev) => {
+      if (ev.key === STORAGE_KEY) {
+        const saved = loadLocalState();
+        if (saved) {
+          if (saved.payments) state.payments = saved.payments;
+          if (saved.notifications) state.notifications = saved.notifications;
+          if (saved.auditLogs) state.auditLogs = saved.auditLogs;
+          if (saved.sheetVerifications) state.sheetVerifications = saved.sheetVerifications;
+          state.invoices = state.invoices.map(recalculateInvoice);
+          if (state.currentUser?.role === 'SUPER_ADMIN') {
+            const pCount = state.payments.filter((p) => p.status === 'pending').length;
+            if (pCount > 0) {
+              showToast('Verifikasi Pembayaran Baru', `Ada ${pCount} transaksi menunggu verifikasi Anda.`, 'warning');
+            }
+          }
+          render();
+        }
+      }
     });
   </script>
 </body>
