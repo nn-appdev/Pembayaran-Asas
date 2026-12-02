@@ -2353,12 +2353,26 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
                             ${p.status === 'pending' ? `
                               <button onclick="processVerificationDecision('${p.id}', 'verified')"
                                 title="Centang Terima & Verifikasi Lunas"
-                                class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition">
+                                class="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1 transition">
                                 <i data-lucide="check-square" class="w-3.5 h-3.5"></i> Terima
                               </button>
                             ` : ''}
-                            <button onclick="openVerifyModal('${p.id}')" class="px-3.5 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold">Periksa</button>
+                            <button onclick="openVerifyModal('${p.id}')"
+                              class="px-3 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold">
+                              Periksa
+                            </button>
+                            <button onclick="openEditPaymentModal('${p.id}')"
+                              title="Edit nominal & keterangan pembayaran"
+                              class="px-2.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1 transition">
+                              <i data-lucide="pencil" class="w-3.5 h-3.5"></i> Edit
+                            </button>
+                            <button onclick="deleteVerificationPayment('${p.id}')"
+                              title="Hapus transaksi"
+                              class="px-2.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center gap-1 transition">
+                              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Hapus
+                            </button>
                           </div>
+                        </td>
                         </td>
                       </tr>
                     `;
@@ -2369,6 +2383,151 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           </div>
         </div>
       `;
+    };
+    window.openEditPaymentModal = (payId) => {
+      const p = state.payments.find((x) => x.id === payId);
+      if (!p) return;
+      const sch = state.schools.find((s) => s.id === p.school_id);
+      const inv = state.invoices.find((i) => i.id === p.invoice_id);
+      const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
+      const currentNoteInfo = getPaymentNoteInfo(p.amount, targetAmt);
+
+      openModal(
+        'Edit Nominal Pembayaran',
+        `${sch?.name || ''} • ${inv?.invoice_number || ''}`,
+        `
+          <form onsubmit="handleSaveEditedPayment(event, '${p.id}')" class="space-y-4 text-xs">
+            <div class="p-3.5 rounded-2xl bg-[#F4F6F9] flex items-center justify-between gap-2">
+              <div>
+                <p class="text-slate-400">Sekolah (NPSN ${escapeHtml(sch?.npsn || '-')})</p>
+                <p class="font-bold text-sm text-[#172B4D]">${escapeHtml(sch?.name || '-')}</p>
+              </div>
+              <div class="text-right">
+                <p class="text-slate-400">Acuan Tagihan / Sisa</p>
+                <p class="font-bold text-sm text-[#172B4D]">${formatIDR(targetAmt)}</p>
+              </div>
+            </div>
+
+            <div>
+              <label class="block font-semibold text-[#172B4D] mb-1">Nominal Pembayaran Baru (Rp) *</label>
+              <input id="edit-pay-amount" type="text" inputmode="numeric" required
+                value="${escapeHtml(formatRibuan(p.amount))}"
+                oninput="this.value = formatRibuan(this.value); const val = parseRibuan(this.value); const info = getPaymentNoteInfo(val, ${targetAmt}); const box = document.getElementById('edit-pay-note-preview'); if (box) { box.className = 'w-full px-3.5 py-2.5 rounded-xl border text-xs font-bold ' + info.cls; box.textContent = info.text; }"
+                class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-[#172B4D] focus:outline-none focus:border-[#172B4D]" />
+            </div>
+
+            <div>
+              <label class="block font-semibold text-[#172B4D] mb-1">Keterangan Pembayaran Otomatis (Kolom P)</label>
+              <div id="edit-pay-note-preview" class="w-full px-3.5 py-2.5 rounded-xl border text-xs font-bold ${currentNoteInfo.cls}">
+                ${escapeHtml(currentNoteInfo.text)}
+              </div>
+            </div>
+
+            <div>
+              <label class="block font-semibold text-[#172B4D] mb-1">Keterangan Lainnya (Kolom Q)</label>
+              <input id="edit-pay-notes" type="text" value="${escapeHtml(p.notes || '')}"
+                placeholder="Catatan koreksi atau keterangan tambahan..."
+                class="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#172B4D]" />
+            </div>
+
+            <div class="flex justify-end gap-2 pt-2">
+              <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 font-semibold">Batal</button>
+              <button type="submit" class="px-5 py-2.5 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold">Simpan Perubahan</button>
+            </div>
+          </form>
+        `,
+        'max-w-md'
+      );
+    };
+
+    window.handleSaveEditedPayment = async (e, payId) => {
+      e.preventDefault();
+      const p = state.payments.find((x) => x.id === payId);
+      if (!p) return;
+
+      const rawAmt = document.getElementById('edit-pay-amount')?.value || '';
+      const newAmount = parseRibuan(rawAmt);
+      const newNotes = (document.getElementById('edit-pay-notes')?.value || '').trim();
+
+      if (newAmount < 0) {
+        showToast('Nominal Tidak Valid', 'Nominal pembayaran tidak boleh kurang dari 0.', 'error');
+        return;
+      }
+
+      const inv = state.invoices.find((i) => i.id === p.invoice_id);
+      const targetAmt = p.target_amount !== undefined ? p.target_amount : (inv?.total_amount || 0);
+      const noteInfo = getPaymentNoteInfo(newAmount, targetAmt);
+      const sch = state.schools.find((s) => s.id === p.school_id);
+
+      p.amount = newAmount;
+      p.payment_note = noteInfo.text;
+      p.payment_note_type = noteInfo.type;
+      p.notes = newNotes;
+      p.updated_at = new Date().toISOString();
+
+      state.invoices = state.invoices.map((item) => (item.id === p.invoice_id ? recalculateInvoice(item) : item));
+
+      if (state.gasWebhookUrl && sch) {
+        try {
+          await fetch(state.gasWebhookUrl, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'edit_amount',
+              npsn: sch.npsn,
+              schoolName: sch.name,
+              amount: newAmount,
+              paymentNote: noteInfo.sheetText,
+              otherNote: newNotes
+            })
+          });
+        } catch (err) {
+          console.warn('Gagal mengirim perubahan nominal ke GAS:', err);
+        }
+      }
+
+      recordAudit(
+        'EDIT_PAYMENT',
+        'payment',
+        p.id,
+        `Mengubah nominal pembayaran ${sch?.name || '-'} menjadi ${formatIDR(newAmount)} (${noteInfo.text})`,
+        p.school_id
+      );
+      saveLocalState();
+      closeModal();
+      showToast('Nominal Diperbarui', `Nominal pembayaran diubah menjadi ${formatIDR(newAmount)}.`, 'success');
+      render();
+    };
+
+    window.deleteVerificationPayment = (payId) => {
+      const p = state.payments.find((x) => x.id === payId);
+      if (!p) return;
+      const sch = state.schools.find((s) => s.id === p.school_id);
+      const inv = state.invoices.find((i) => i.id === p.invoice_id);
+
+      const confirmed = confirm(
+        `Hapus transaksi ${inv?.invoice_number || ''} untuk ${sch?.name || 'sekolah ini'} senilai ${formatIDR(p.amount)}?`
+      );
+      if (!confirmed) return;
+
+      if (p.sheet_key && state.sheetVerifications[p.sheet_key]) {
+        delete state.sheetVerifications[p.sheet_key];
+      }
+
+      state.payments = state.payments.filter((x) => x.id !== payId);
+      state.invoices = state.invoices.map((item) => (item.id === p.invoice_id ? recalculateInvoice(item) : item));
+
+      recordAudit(
+        'DELETE_PAYMENT',
+        'payment',
+        payId,
+        `Menghapus transaksi ${inv?.invoice_number || payId} milik ${sch?.name || '-'} senilai ${formatIDR(p.amount)}`,
+        p.school_id
+      );
+      saveLocalState();
+      showToast('Transaksi Dihapus', 'Data transaksi telah dihapus dari daftar aplikasi.', 'success');
+      render();
     };
 
     // =========================================================================
