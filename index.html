@@ -2399,6 +2399,13 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
                               class="px-3 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold">
                               Periksa
                             </button>
+                            ${p.status !== 'rejected' ? `
+                            <button onclick="quickRejectPayment('${p.id}')"
+                              title="Tolak pembayaran & kembalikan status"
+                              class="px-2.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1 transition">
+                              <i data-lucide="x-circle" class="w-3.5 h-3.5"></i> Tolak
+                            </button>
+                          ` : ''}
                             <button onclick="openEditPaymentModal('${p.id}')"
                               title="Edit nominal & keterangan pembayaran"
                               class="px-2.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1 transition">
