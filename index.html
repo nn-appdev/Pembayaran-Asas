@@ -238,6 +238,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       maintenanceMessage: 'Kami sedang melakukan pembaruan sistem dan sinkronisasi data untuk meningkatkan kualitas layanan EDU-PAY. Mohon tunggu beberapa saat.',
       maintenanceEta: 'Segera kembali online',
       sheetVerifications: {},
+      overpaymentRefunds: {},
+      
       schools: [],
       users: [],
       bankAccounts: [
@@ -391,6 +393,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         maintenanceMessage: state.maintenanceMessage,
         maintenanceEta: state.maintenanceEta,
         sheetVerifications: state.sheetVerifications,
+        overpaymentRefunds: state.overpaymentRefunds,
         payments: state.payments,
         auditLogs: state.auditLogs.slice(0, 150),
         notifications: state.notifications.slice(0, 100),
@@ -732,6 +735,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         if (saved.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
         if (saved.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
         if (saved.sheetVerifications) state.sheetVerifications = saved.sheetVerifications;
+        if (saved.overpaymentRefunds) state.overpaymentRefunds = saved.overpaymentRefunds;
         if (saved.bankAccounts?.length) state.bankAccounts = saved.bankAccounts;
         if (saved.auditLogs?.length) state.auditLogs = saved.auditLogs;
         if (saved.notifications?.length) state.notifications = saved.notifications;
@@ -1518,6 +1522,249 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       `;
     };
 
+    const getDashboardFinancialBreakdown = () => {
+      const activeInvoices = state.invoices.filter((i) => i.status !== 'draft' && i.status !== 'archived');
+      let totalShortfall = 0;
+      let totalOverpaymentRemaining = 0;
+      const shortfallSchools = [];
+      const overpaymentSchools = [];
+
+      activeInvoices.forEach((inv) => {
+        const sch = state.schools.find((s) => s.id === inv.school_id);
+        const schoolName = sch?.name || inv.title;
+        const schoolNpsn = sch?.npsn || '-';
+
+        // 1. Cek Kekurangan Transfer
+        if (inv.remaining_amount > 0) {
+          totalShortfall += inv.remaining_amount;
+          shortfallSchools.push({
+            schoolId: inv.school_id,
+            schoolName,
+            schoolNpsn,
+            invoiceNumber: inv.invoice_number,
+            totalAmount: inv.total_amount,
+            paidAmount: inv.paid_amount,
+            shortfallAmount: inv.remaining_amount
+          });
+        }
+
+        // 2. Cek Kelebihan Transfer (dikurangi yang sudah ditransfer balik)
+        const rawExcess = Math.max(0, (inv.paid_amount || 0) - (inv.total_amount || 0));
+        if (rawExcess > 0) {
+          const refundRecord = state.overpaymentRefunds[inv.school_id];
+          const refundedAmount = Number(refundRecord?.amount || 0);
+          const remainingExcess = Math.max(0, rawExcess - refundedAmount);
+
+          totalOverpaymentRemaining += remainingExcess;
+          overpaymentSchools.push({
+            schoolId: inv.school_id,
+            schoolName,
+            schoolNpsn,
+            invoiceNumber: inv.invoice_number,
+            totalAmount: inv.total_amount,
+            paidAmount: inv.paid_amount,
+            rawExcess,
+            refundedAmount,
+            remainingExcess,
+            refundedAt: refundRecord?.refundedAt || null,
+            isFullyRefunded: remainingExcess === 0
+          });
+        }
+      });
+
+      return {
+        totalShortfall,
+        totalOverpaymentRemaining,
+        shortfallSchools: shortfallSchools.sort((a, b) => b.shortfallAmount - a.shortfallAmount),
+        overpaymentSchools: overpaymentSchools.sort((a, b) => b.remainingExcess - a.remainingExcess),
+        activeOverpaymentCount: overpaymentSchools.filter((s) => !s.isFullyRefunded).length
+      };
+    };
+
+    window.openOverpaymentSchoolsModal = () => {
+      const { overpaymentSchools, totalOverpaymentRemaining } = getDashboardFinancialBreakdown();
+      openModal(
+        'Sekolah Kelebihan Transfer',
+        `Sisa kelebihan belum dikembalikan: ${formatIDR(totalOverpaymentRemaining)}`,
+        `
+          <div class="space-y-3 text-xs">
+            <p class="text-slate-500">Klik nama sekolah untuk membuka jendela rincian dan menandai pengembalian dana (transfer balik).</p>
+            ${overpaymentSchools.length === 0 ? `
+              <div class="p-8 text-center rounded-2xl bg-[#F4F6F9] text-slate-400">
+                Tidak ada sekolah yang mengalami kelebihan transfer.
+              </div>
+            ` : `
+              <div class="space-y-2.5">
+                ${overpaymentSchools.map((item) => `
+                  <div onclick="openSchoolOverpaymentDetailModal('${item.schoolId}')"
+                    class="p-4 rounded-2xl border transition cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${item.isFullyRefunded ? 'bg-emerald-50/60 border-emerald-200 hover:bg-emerald-50' : 'bg-white border-slate-200 hover:border-blue-400 hover:bg-blue-50/30'}">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 flex-wrap">
+                        <p class="font-bold text-sm text-[#172B4D]">${escapeHtml(item.schoolName)}</p>
+                        ${item.isFullyRefunded
+                          ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Sudah Ditransfer Balik</span>'
+                          : '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-700">Belum Dikembalikan</span>'}
+                      </div>
+                      <p class="text-[11px] text-slate-500 mt-0.5">NPSN ${escapeHtml(item.schoolNpsn)} • ${escapeHtml(item.invoiceNumber)}</p>
+                    </div>
+                    <div class="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                      <div class="text-left sm:text-right">
+                        <p class="text-[10px] text-slate-400 uppercase font-semibold">Sisa Kelebihan</p>
+                        <p class="font-extrabold text-sm ${item.isFullyRefunded ? 'text-emerald-600 line-through' : 'text-blue-600'}">
+                          ${formatIDR(item.isFullyRefunded ? item.rawExcess : item.remainingExcess)}
+                        </p>
+                      </div>
+                      <span class="px-3 py-1.5 rounded-xl bg-[#172B4D] text-white font-semibold text-[11px]">Buka →</span>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            `}
+          </div>
+        `,
+        'max-w-2xl'
+      );
+    };
+
+    window.openSchoolOverpaymentDetailModal = (schoolId) => {
+      const { overpaymentSchools } = getDashboardFinancialBreakdown();
+      const item = overpaymentSchools.find((s) => s.schoolId === schoolId);
+      if (!item) return;
+
+      openModal(
+        item.schoolName,
+        `NPSN ${item.schoolNpsn} • ${item.invoiceNumber}`,
+        `
+          <div class="space-y-4 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#F4F6F9]">
+              <div>
+                <p class="text-slate-400">Total Tagihan</p>
+                <p class="font-bold text-sm text-[#172B4D] mt-0.5">${formatIDR(item.totalAmount)}</p>
+              </div>
+              <div>
+                <p class="text-slate-400">Terverifikasi Masuk</p>
+                <p class="font-bold text-sm text-emerald-700 mt-0.5">${formatIDR(item.paidAmount)}</p>
+              </div>
+              <div>
+                <p class="text-slate-400">Sisa Kelebihan Transfer</p>
+                <p class="font-extrabold text-base ${item.isFullyRefunded ? 'text-emerald-600' : 'text-blue-600'} mt-0.5">
+                  ${formatIDR(item.remainingExcess)}
+                </p>
+              </div>
+            </div>
+
+            ${item.isFullyRefunded ? `
+              <div class="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 space-y-2">
+                <div class="flex items-center gap-2 font-bold text-sm">
+                  <i data-lucide="check-circle-2" class="w-5 h-5 text-emerald-600"></i>
+                  Kelebihan Dana Sudah Ditransfer Balik
+                </div>
+                <p>Nominal <strong>${formatIDR(item.refundedAmount)}</strong> telah ditandai selesai dikembalikan${item.refundedAt ? ` pada ${formatDateTimeID(item.refundedAt)}` : ''}.</p>
+                <button type="button" onclick="undoOverpaymentRefund('${item.schoolId}')"
+                  class="mt-1 px-3 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-700 font-semibold text-[11px]">
+                  Batalkan Tanda Centang
+                </button>
+              </div>
+            ` : `
+              <div class="p-4 rounded-2xl bg-blue-50/70 border border-blue-200 space-y-3">
+                <p class="text-slate-700 leading-relaxed">
+                  Klik tombol centang di bawah jika kelebihan transfer sebesar <strong class="text-blue-700">${formatIDR(item.remainingExcess)}</strong> sudah ditransfer balik ke rekening sekolah. Total kelebihan transfer di Dashboard akan otomatis berkurang.
+                </p>
+                <button type="button" onclick="confirmOverpaymentRefund('${item.schoolId}', ${item.rawExcess})"
+                  class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition">
+                  <i data-lucide="check-square" class="w-4 h-4"></i>
+                  Tandai Sudah Ditransfer Balik (${formatIDR(item.remainingExcess)})
+                </button>
+              </div>
+            `}
+
+            <div class="flex justify-between items-center pt-2 border-t border-slate-100">
+              <button type="button" onclick="openOverpaymentSchoolsModal()"
+                class="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-[#172B4D] font-semibold">
+                ← Kembali ke Daftar
+              </button>
+              <button type="button" onclick="closeModal()"
+                class="px-4 py-2 rounded-xl bg-[#F4F6F9] hover:bg-slate-200 text-slate-600 font-semibold">
+                Tutup
+              </button>
+            </div>
+          </div>
+        `,
+        'max-w-lg'
+      );
+    };
+
+    window.confirmOverpaymentRefund = (schoolId, totalExcessAmount) => {
+      const sch = state.schools.find((s) => s.id === schoolId);
+      const now = new Date().toISOString();
+      state.overpaymentRefunds[schoolId] = {
+        amount: Number(totalExcessAmount) || 0,
+        refundedAt: now,
+        refundedBy: state.currentUser?.full_name || 'Super Admin'
+      };
+      recordAudit(
+        'REFUND_OVERPAYMENT',
+        'payment',
+        schoolId,
+        `Menandai kelebihan transfer ${sch?.name || schoolId} sebesar ${formatIDR(totalExcessAmount)} sudah ditransfer balik.`,
+        schoolId
+      );
+      pushNotification(
+        schoolId,
+        'Kelebihan Transfer Dikembalikan',
+        `Kelebihan pembayaran sebesar ${formatIDR(totalExcessAmount)} telah ditransfer balik oleh Super Admin.`,
+        'success'
+      );
+      saveLocalState();
+      render();
+      showToast('Transfer Balik Dicatat', `Kelebihan transfer ${sch?.name || ''} otomatis dikurangi dari Dashboard.`, 'success');
+      openSchoolOverpaymentDetailModal(schoolId);
+    };
+
+    window.undoOverpaymentRefund = (schoolId) => {
+      const sch = state.schools.find((s) => s.id === schoolId);
+      delete state.overpaymentRefunds[schoolId];
+      recordAudit(
+        'UNDO_REFUND_OVERPAYMENT',
+        'payment',
+        schoolId,
+        `Membatalkan tanda transfer balik kelebihan pembayaran untuk ${sch?.name || schoolId}.`,
+        schoolId
+      );
+      saveLocalState();
+      render();
+      showToast('Status Dikembalikan', 'Tanda transfer balik dibatalkan.', 'warning');
+      openSchoolOverpaymentDetailModal(schoolId);
+    };
+
+    window.openShortfallSchoolsModal = () => {
+      const { shortfallSchools, totalShortfall } = getDashboardFinancialBreakdown();
+      openModal(
+        'Sekolah Kekurangan Transfer',
+        `Total kekurangan tagihan: ${formatIDR(totalShortfall)} (${shortfallSchools.length} sekolah)`,
+        `
+          <div class="space-y-2.5 text-xs">
+            ${shortfallSchools.length === 0 ? `
+              <div class="p-8 text-center rounded-2xl bg-emerald-50 text-emerald-700 font-semibold">
+                Seluruh sekolah sudah melunasi tagihan!
+              </div>
+            ` : shortfallSchools.map((item) => `
+              <div class="p-3.5 rounded-2xl border border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <p class="font-bold text-sm text-[#172B4D] truncate">${escapeHtml(item.schoolName)}</p>
+                  <p class="text-[11px] text-slate-500">NPSN ${escapeHtml(item.schoolNpsn)} • Terbayar: ${formatIDR(item.paidAmount)} / ${formatIDR(item.totalAmount)}</p>
+                </div>
+                <div class="text-left sm:text-right shrink-0">
+                  <p class="text-[10px] text-slate-400 uppercase font-semibold">Kekurangan</p>
+                  <p class="font-extrabold text-sm text-rose-600">${formatIDR(item.shortfallAmount)}</p>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `,
+        'max-w-2xl'
+      );
+    };
     const renderSuperAdminDashboard = () => {
       const activeSchools = state.schools.filter((s) => s.is_active).length;
       const totalTagihan = state.invoices
@@ -1528,6 +1775,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         .reduce((s, p) => s + p.amount, 0);
       const totalMenunggu = state.payments.filter((p) => p.status === 'pending').length;
       const totalDitolak = state.payments.filter((p) => p.status === 'rejected').length;
+      const breakdown = getDashboardFinancialBreakdown();
 
       return `
         <div class="space-y-6">
@@ -1603,6 +1851,37 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             </div>
           </div>
 
+          <!-- Ringkasan Kekurangan & Kelebihan Transfer -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div onclick="openShortfallSchoolsModal()" class="bg-white p-5 rounded-3xl border border-rose-200 shadow-xs cursor-pointer hover:border-rose-400 transition">
+              <div class="flex items-center justify-between">
+                <span class="text-xs text-rose-600 font-semibold">Kekurangan Total Tagihan</span>
+                <i data-lucide="trending-down" class="w-4 h-4 text-rose-500"></i>
+              </div>
+              <p class="text-2xl font-extrabold mt-2 text-rose-600">${maskNominal(breakdown.totalShortfall)}</p>
+              <p class="text-[11px] text-slate-400 mt-1">Akumulasi sisa tagihan belum terbayar</p>
+            </div>
+
+            <div onclick="openOverpaymentSchoolsModal()" class="bg-white p-5 rounded-3xl border border-blue-200 shadow-xs cursor-pointer hover:border-blue-500 transition">
+              <div class="flex items-center justify-between">
+                <span class="text-xs text-blue-700 font-semibold">Sekolah Kelebihan Transfer</span>
+                <i data-lucide="arrow-up-right" class="w-4 h-4 text-blue-600"></i>
+              </div>
+              <p class="text-2xl font-extrabold mt-2 text-blue-600">${breakdown.activeOverpaymentCount} <span class="text-sm font-bold text-slate-500">Sekolah</span></p>
+              <p class="text-[11px] text-blue-600 font-semibold mt-1">
+                Sisa kelebihan: ${maskNominal(breakdown.totalOverpaymentRemaining)} • Klik untuk transfer balik →
+              </p>
+            </div>
+
+            <div onclick="openShortfallSchoolsModal()" class="bg-white p-5 rounded-3xl border border-amber-200 shadow-xs cursor-pointer hover:border-[#F28C28] transition">
+              <div class="flex items-center justify-between">
+                <span class="text-xs text-[#D97706] font-semibold">Sekolah Kekurangan Transfer</span>
+                <i data-lucide="alert-triangle" class="w-4 h-4 text-[#F28C28]"></i>
+              </div>
+              <p class="text-2xl font-extrabold mt-2 text-[#172B4D]">${breakdown.shortfallSchools.length} <span class="text-sm font-bold text-slate-500">Sekolah</span></p>
+              <p class="text-[11px] text-slate-400 mt-1">Klik untuk lihat daftar sekolah belum lunas →</p>
+            </div>
+          </div>
           <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
             <div class="xl:col-span-2 bg-white p-6 rounded-3xl border border-slate-100 shadow-xs">
               <h3 class="font-bold text-[#172B4D] text-base mb-1">Progres Realisasi Pembayaran Sekolah</h3>
@@ -3512,6 +3791,7 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
           if (saved.notifications) state.notifications = saved.notifications;
           if (saved.auditLogs) state.auditLogs = saved.auditLogs;
           if (saved.sheetVerifications) state.sheetVerifications = saved.sheetVerifications;
+          if (saved.overpaymentRefunds) state.overpaymentRefunds = saved.overpaymentRefunds;
           state.invoices = state.invoices.map(recalculateInvoice);
           if (state.currentUser?.role === 'SUPER_ADMIN') {
             const pCount = state.payments.filter((p) => p.status === 'pending').length;
