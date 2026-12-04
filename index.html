@@ -1080,7 +1080,52 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
       );
     };
 
-    window.toggleWebActivation = (publish) => {
+    window.syncWebStatusFromServer = async () => {
+      if (!state.gasWebhookUrl) return;
+      try {
+        const sep = state.gasWebhookUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${state.gasWebhookUrl}${sep}action=get_web_status&t=${Date.now()}`, {
+          method: 'GET',
+          redirect: 'follow',
+          cache: 'no-store'
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (typeof data.isWebPublished === 'boolean') {
+          const changed = state.isWebPublished !== data.isWebPublished;
+          state.isWebPublished = data.isWebPublished;
+          if (data.maintenanceMessage) state.maintenanceMessage = data.maintenanceMessage;
+          if (data.maintenanceEta) state.maintenanceEta = data.maintenanceEta;
+          saveLocalState();
+          if (changed || (!state.isWebPublished && state.currentUser?.role !== 'SUPER_ADMIN')) {
+            render();
+          }
+        }
+      } catch (err) {
+        console.warn('Gagal memeriksa status publikasi web:', err);
+      }
+    };
+
+    const pushWebStatusToServer = async () => {
+      if (!state.gasWebhookUrl) return;
+      try {
+        await fetch(state.gasWebhookUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'set_web_status',
+            isWebPublished: state.isWebPublished,
+            maintenanceMessage: state.maintenanceMessage,
+            maintenanceEta: state.maintenanceEta
+          })
+        });
+      } catch (err) {
+        console.warn('Gagal mengirim status web ke server:', err);
+      }
+    };
+
+    window.toggleWebActivation = async (publish) => {
       state.isWebPublished = Boolean(publish);
       recordAudit(
         publish ? 'WEB_PUBLISHED' : 'WEB_MAINTENANCE',
@@ -1089,24 +1134,26 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         publish ? 'Menerbitkan kembali web app EDU-PAY untuk seluruh sekolah.' : 'Mengaktifkan mode Tidak Terbit (Maintenance).'
       );
       saveLocalState();
+      render();
+      await pushWebStatusToServer();
       showToast(
-        publish ? 'Web Diterbitkan' : 'Mode Maintenance Aktif',
+        publish ? 'Web Diterbitkan (Global)' : 'Mode Maintenance Aktif (Global)',
         publish
-          ? 'Seluruh sekolah kini dapat mengakses halaman login dan layanan EDU-PAY.'
-          : 'Pengunjung dan akun sekolah kini melihat halaman proses maintenance.',
+          ? 'Seluruh sekolah di semua perangkat kini dapat mengakses EDU-PAY.'
+          : 'Seluruh akun sekolah di semua perangkat kini menampilkan halaman Tidak Terbit.',
         publish ? 'success' : 'warning'
       );
-      render();
     };
 
-    window.saveMaintenanceSettings = (e) => {
+    window.saveMaintenanceSettings = async (e) => {
       e.preventDefault();
       const msg = (document.getElementById('maint-msg-input')?.value || '').trim();
       const eta = (document.getElementById('maint-eta-input')?.value || '').trim();
       if (msg) state.maintenanceMessage = msg;
       if (eta) state.maintenanceEta = eta;
       saveLocalState();
-      showToast('Pengaturan Maintenance Disimpan', 'Pesan dan estimasi waktu telah diperbarui.', 'success');
+      await pushWebStatusToServer();
+      showToast('Pengaturan Maintenance Disimpan', 'Pesan dan estimasi waktu disinkronkan ke seluruh perangkat.', 'success');
       render();
     };
 
@@ -3777,6 +3824,24 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
       if (saved?.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
       if (saved?.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
       syncGoogleSheetData(true);
+    });
+    window.addEventListener('DOMContentLoaded', () => {
+      const saved = loadLocalState();
+      if (saved && typeof saved.isWebPublished === 'boolean') {
+        state.isWebPublished = saved.isWebPublished;
+      }
+      if (saved?.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
+      if (saved?.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
+
+      syncWebStatusFromServer();
+      syncGoogleSheetData(true);
+
+      // Cek status Terbit / Tidak Terbit otomatis setiap 30 detik untuk semua akun
+      setInterval(() => {
+        if (state.currentUser?.role !== 'SUPER_ADMIN') {
+          syncWebStatusFromServer();
+        }
+      }, 30000);
     });
 
     // Sinkronisasi otomatis antar-tab browser (misal: Tab Sekolah mengirim bukti -> Tab Super Admin langsung muncul notifikasi)
