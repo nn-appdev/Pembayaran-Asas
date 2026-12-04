@@ -86,8 +86,8 @@
     const GOOGLE_DRIVE_FOLDER_URL =
       'https://drive.google.com/drive/folders/10ZHpEjcS7oXN5wuhy8HV2Ox1xoFip77n?usp=sharing';
     const DEFAULT_GAS_WEBHOOK_URL =
-      'https://script.google.com/macros/s/AKfycbyQIhLlU2Y_9GB3XdTjCHCR9OFFRmXWS2H8N9c32c5Y7991usdw0AdekWiGzAEKvzI/exec';
-    const GAS_WEBHOOK_KEY = 'edupay_gas_webhook_url_v1';
+      'https://script.google.com/macros/s/AKfycbzBABl1nas2-uI5LDeShjXQXelzo0MA2_ub9pKLIldc8nVzlKkoi7PLGjwuDpwq-2U/exec';
+    const GAS_WEBHOOK_KEY = 'edupay_gas_webhook_url_v2';
     const STORAGE_KEY = 'edupay_local_state_v2';
 
     const REGISTERED_SCHOOLS_FALLBACK = [
@@ -4285,12 +4285,12 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
             const pCount = state.payments.filter((p) => p.status === 'pending').length;
             if (pCount > 0) {
               showToast('Verifikasi Pembayaran Baru', `Ada ${pCount} transaksi menunggu verifikasi Anda.`, 'warning');
-            }
-          }
-          render();
         }
       }
-    });
-  </script>
+      render();
+    }
+  }
+});
+</script>
 </body>
 </html>
