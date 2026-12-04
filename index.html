@@ -943,6 +943,11 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           if (refreshedUser) state.currentUser = refreshedUser;
         }
         state.sheetSyncStatus = 'synced';
+        await syncWebStatusFromServer();
+        if (!silent) {
+          showToast('Refresh & Sinkronisasi Berhasil', `${entries.length} data sekolah & status verifikasi terbaru berhasil dimuat.`, 'success');
+        }
+        
         if (!silent) {
           showToast('Refresh & Sinkronisasi Berhasil', `${entries.length} data sekolah & status verifikasi terbaru berhasil dimuat.`, 'success');
         }
@@ -1034,20 +1039,14 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
       state.currentUser = found;
       state.loginPassword = '';
+      state.currentUser = found;
+      state.loginPassword = '';
       state.activePage = 'dashboard';
-      // Muat ulang status verifikasi terbaru sebelum menampilkan dashboard
-      const latestSaved = loadLocalState();
-      if (latestSaved) {
-        if (latestSaved.sheetVerifications) state.sheetVerifications = latestSaved.sheetVerifications;
-        if (latestSaved.payments) state.payments = latestSaved.payments;
-        if (latestSaved.notifications) state.notifications = latestSaved.notifications;
-        state.invoices = state.invoices.map(recalculateInvoice);
-      }
       recordAudit('LOGIN', 'auth', found.id, `Login berhasil sebagai ${found.npsn_username}`);
       saveLocalState();
       showToast('Berhasil Masuk', `Selamat datang, ${found.full_name}`, 'success');
       render();
-    };
+      syncWebStatusFromServer();
 
     window.handleLogout = () => {
       if (state.currentUser) {
@@ -1090,15 +1089,27 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         });
         if (!res.ok) return;
         const data = await res.json();
+        let needRender = false;
+
         if (typeof data.isWebPublished === 'boolean') {
-          const changed = state.isWebPublished !== data.isWebPublished;
-          state.isWebPublished = data.isWebPublished;
-          if (data.verifications && typeof data.verifications === 'object') {
-          let statusChanged = false;
+          if (state.isWebPublished !== data.isWebPublished) {
+            state.isWebPublished = data.isWebPublished;
+            needRender = true;
+          }
+          if (data.maintenanceMessage) state.maintenanceMessage = data.maintenanceMessage;
+          if (data.maintenanceEta) state.maintenanceEta = data.maintenanceEta;
+          if (!state.isWebPublished && state.currentUser?.role !== 'SUPER_ADMIN') {
+            needRender = true;
+          }
+        }
+
+        if (data.verifications && typeof data.verifications === 'object') {
           const now = new Date().toISOString();
+          let statusChanged = false;
 
           state.schools.forEach((sch) => {
-            const liveStatus = String(data.verifications[sch.npsn] || '').trim();
+            const cleanNpsn = String(sch.npsn || '').replace(/\.0$/, '').replace(/\s+/g, '').trim();
+            const liveStatus = String(data.verifications[cleanNpsn] || data.verifications[sch.npsn] || '').trim();
             if (!liveStatus) return;
 
             if (sch.sheet_verify_col_q !== liveStatus) {
@@ -1133,19 +1144,16 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
           if (statusChanged) {
             state.invoices = state.invoices.map(recalculateInvoice);
-            saveLocalState();
-            render();
+            needRender = true;
           }
         }
-          if (data.maintenanceMessage) state.maintenanceMessage = data.maintenanceMessage;
-          if (data.maintenanceEta) state.maintenanceEta = data.maintenanceEta;
+
+        if (needRender) {
           saveLocalState();
-          if (changed || (!state.isWebPublished && state.currentUser?.role !== 'SUPER_ADMIN')) {
-            render();
-          }
+          render();
         }
       } catch (err) {
-        console.warn('Gagal memeriksa status publikasi web:', err);
+        console.warn('Gagal menyinkronkan status live dari server:', err);
       }
     };
 
