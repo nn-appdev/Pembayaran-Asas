@@ -3337,6 +3337,383 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
         return b.transfer_date.localeCompare(a.transfer_date);
       });
     };
+      const terbilangAngka = (n) => {
+      const satuan = ['', 'Satu', 'Dua', 'Tiga', 'Empat', 'Lima', 'Enam', 'Tujuh', 'Delapan', 'Sembilan', 'Sepuluh', 'Sebelas'];
+      n = Math.floor(Math.abs(Number(n) || 0));
+      if (n < 12) return satuan[n];
+      if (n < 20) return `${terbilangAngka(n - 10)} Belas`;
+      if (n < 100) return `${terbilangAngka(Math.floor(n / 10))} Puluh ${terbilangAngka(n % 10)}`.trim();
+      if (n < 200) return `Seratus ${terbilangAngka(n - 100)}`.trim();
+      if (n < 1000) return `${terbilangAngka(Math.floor(n / 100))} Ratus ${terbilangAngka(n % 100)}`.trim();
+      if (n < 2000) return `Seribu ${terbilangAngka(n - 1000)}`.trim();
+      if (n < 1000000) return `${terbilangAngka(Math.floor(n / 1000))} Ribu ${terbilangAngka(n % 1000)}`.trim();
+      if (n < 1000000000) return `${terbilangAngka(Math.floor(n / 1000000))} Juta ${terbilangAngka(n % 1000000)}`.trim();
+      if (n < 1000000000000) return `${terbilangAngka(Math.floor(n / 1000000000))} Miliar ${terbilangAngka(n % 1000000000)}`.trim();
+      return '';
+    };
+
+    const terbilangIDR = (amount) => {
+      const num = Math.floor(Math.abs(Number(amount) || 0));
+      if (num === 0) return 'Nol Rupiah';
+      return `${terbilangAngka(num).replace(/\s+/g, ' ').trim()} Rupiah`;
+    };
+
+    window.openPrintAdminDocsModal = () => {
+      if (state.reportSchoolFilter && state.reportSchoolFilter !== 'all') {
+        window.printSchoolAdminDocs(state.reportSchoolFilter);
+        return;
+      }
+      openModal(
+        'Cetak Administrasi Sekolah (A4)',
+        'Pilih sekolah untuk mencetak Surat Pesanan & Berita Acara Serah Terima Barang.',
+        `
+          <form onsubmit="event.preventDefault(); const sid = document.getElementById('print-doc-school')?.value; if (sid) { closeModal(); printSchoolAdminDocs(sid); }" class="space-y-4 text-xs">
+            <div>
+              <label class="block font-semibold text-[#172B4D] mb-1.5">Pilih Sekolah *</label>
+              <select id="print-doc-school" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                <option value="">-- Pilih Sekolah --</option>
+                ${state.schools.map((s) => `<option value="${s.id}">${escapeHtml(s.name)} (NPSN ${escapeHtml(s.npsn)})</option>`).join('')}
+              </select>
+            </div>
+            <div class="flex justify-end gap-2 pt-1">
+              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold">Batal</button>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold">Cetak A4</button>
+            </div>
+          </form>
+        `,
+        'max-w-md'
+      );
+    };
+
+    window.printSchoolAdminDocs = (schoolId) => {
+      const sch = state.schools.find((s) => s.id === schoolId);
+      if (!sch) {
+        showToast('Sekolah Tidak Ditemukan', 'Pilih sekolah terlebih dahulu.', 'error');
+        return;
+      }
+      const inv = state.invoices.find((i) => i.school_id === sch.id);
+      const nominal = inv ? Number(inv.total_amount || 0) : Number(sch.sheet_billing_amount || 0);
+      const namaSekolah = escapeHtml(sch.name);
+      const nominalText = escapeHtml(formatIDR(nominal));
+      const terbilangText = escapeHtml(terbilangIDR(nominal));
+
+      const printWin = window.open('', '_blank', 'width=900,height=1000');
+      if (!printWin) {
+        showToast('Popup Diblokir', 'Izinkan pop-up di browser Anda untuk mencetak dokumen A4.', 'warning');
+        return;
+      }
+
+      const kopSuratHtml = `
+        <div class="kop">
+          <div class="kop-title">FELIX "COPY CENTER"</div>
+          <div class="kop-sub">JL. Sidomulyo No. 9. Wonosobo. Telp 08527289332</div>
+        </div>
+      `;
+
+      printWin.document.write(`<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <title>Administrasi Cetak Soal - ${namaSekolah}</title>
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 2cm;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: "Times New Roman", Times, serif;
+      font-size: 12pt;
+      line-height: 1.5;
+      color: #000;
+      margin: 0;
+      padding: 0;
+      background: #fff;
+    }
+    .page {
+      width: 100%;
+      page-break-after: always;
+    }
+    .page:last-child {
+      page-break-after: auto;
+    }
+    .kop {
+      text-align: center;
+      border-bottom: 3px double #000;
+      padding-bottom: 8px;
+      margin-bottom: 20px;
+    }
+    .kop-title {
+      font-size: 16pt;
+      font-weight: bold;
+      letter-spacing: 0.5px;
+    }
+    .kop-sub {
+      font-size: 11pt;
+      margin-top: 2px;
+    }
+    .doc-title {
+      text-align: center;
+      font-size: 13pt;
+      font-weight: bold;
+      text-decoration: underline;
+      margin: 16px 0 20px;
+    }
+    table.info {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 14px;
+    }
+    table.info td {
+      padding: 2px 4px;
+      vertical-align: top;
+    }
+    table.info td.lbl {
+      width: 110px;
+    }
+    table.info td.sep {
+      width: 14px;
+      text-align: center;
+    }
+    table.items {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 24px;
+    }
+    table.items th,
+    table.items td {
+      border: 1px solid #000;
+      padding: 8px 10px;
+      vertical-align: top;
+    }
+    table.items th {
+      text-align: center;
+      font-weight: bold;
+    }
+    .text-center { text-align: center; }
+    .text-right { text-align: right; }
+    .bold { font-weight: bold; }
+    .italic { font-style: italic; }
+    .party-block {
+      margin: 8px 0 12px 16px;
+    }
+    .party-note {
+      margin: 4px 0 10px 24px;
+    }
+    .sig-grid {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 40px;
+      padding: 0 24px;
+    }
+    .sig-col {
+      width: 42%;
+      text-align: center;
+    }
+    .sig-space {
+      height: 76px;
+    }
+    .no-print-bar {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      gap: 8px;
+      z-index: 99;
+    }
+    .no-print-bar button {
+      font-family: Arial, sans-serif;
+      font-size: 12px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    .btn-print { background: #172B4D; color: #fff; }
+    .btn-close { background: #e2e8f0; color: #1e293b; }
+    @media print {
+      .no-print-bar { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="no-print-bar">
+    <button class="btn-print" onclick="window.print()">Cetak / Simpan PDF (A4)</button>
+    <button class="btn-close" onclick="window.close()">Tutup</button>
+  </div>
+
+  <!-- HALAMAN 1: SURAT PESANAN -->
+  <div class="page">
+    ${kopSuratHtml}
+    <div class="doc-title">SURAT PESANAN</div>
+
+    <table class="info">
+      <tr>
+        <td class="lbl">Nama</td>
+        <td class="sep">:</td>
+        <td></td>
+      </tr>
+      <tr>
+        <td class="lbl">Jabatan</td>
+        <td class="sep">:</td>
+        <td>Kepala Sekolah</td>
+      </tr>
+      <tr>
+        <td class="lbl">Alamat</td>
+        <td class="sep">:</td>
+        <td>${namaSekolah}</td>
+      </tr>
+    </table>
+
+    <p style="margin: 12px 0 6px;">Melakukan pesanan sebagai berikut:</p>
+
+    <table class="items">
+      <thead>
+        <tr>
+          <th style="width: 48px;">No</th>
+          <th>Nama Barang</th>
+          <th style="width: 190px;">Total Harga</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="text-center">1</td>
+          <td>Cetak Paket Soal Asesmen Sumatif Awal Semester 2026</td>
+          <td class="text-right">${nominalText}</td>
+        </tr>
+        <tr>
+          <td colspan="2" class="text-right bold">Total:</td>
+          <td class="text-right bold">${nominalText}</td>
+        </tr>
+        <tr>
+          <td colspan="3"><strong>Terbilang:</strong> <span class="italic">${terbilangText}</span></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="sig-grid">
+      <div class="sig-col">
+        <div>&nbsp;</div>
+        <div>Pelaksana</div>
+        <div class="sig-space"></div>
+        <div>(.......................................)</div>
+      </div>
+      <div class="sig-col">
+        <div>Wonosobo, Desember 2026</div>
+        <div>Penyedia</div>
+        <div class="sig-space"></div>
+        <div class="bold">Adi Yuwono</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- HALAMAN 2: BERITA ACARA SERAH TERIMA BARANG -->
+  <div class="page">
+    ${kopSuratHtml}
+    <div class="doc-title">BERITA ACARA SERAH TERIMA BARANG</div>
+
+    <p style="margin: 0 0 12px; text-align: justify;">
+      Pada hari ini Jumat, 27 November 2026, yang bertanda tangan di bawah ini:
+    </p>
+
+    <div class="party-block">
+      <table class="info" style="margin-bottom: 2px;">
+        <tr>
+          <td style="width: 22px;">1.</td>
+          <td class="lbl">Nama</td>
+          <td class="sep">:</td>
+          <td>Adi Yuwono</td>
+        </tr>
+        <tr>
+          <td></td>
+          <td class="lbl">Jabatan</td>
+          <td class="sep">:</td>
+          <td>Pemilik Felix Copy Center</td>
+        </tr>
+        <tr>
+          <td></td>
+          <td class="lbl">Alamat</td>
+          <td class="sep">:</td>
+          <td>Jl. Sidomulyo no. 9 Wonosobo</td>
+        </tr>
+      </table>
+      <div class="party-note">Selanjutnya disebut sebagai pihak Pertama</div>
+
+      <table class="info" style="margin-bottom: 2px;">
+        <tr>
+          <td style="width: 22px;">2.</td>
+          <td class="lbl">Nama</td>
+          <td class="sep">:</td>
+          <td></td>
+        </tr>
+        <tr>
+          <td></td>
+          <td class="lbl">Jabatan</td>
+          <td class="sep">:</td>
+          <td>Kepala Sekolah</td>
+        </tr>
+        <tr>
+          <td></td>
+          <td class="lbl">Alamat</td>
+          <td class="sep">:</td>
+          <td>${namaSekolah}</td>
+        </tr>
+      </table>
+      <div class="party-note">Selanjutnya disebut sebagai pihak Kedua.</div>
+    </div>
+
+    <p style="margin: 12px 0 8px; text-align: justify;">
+      Pihak pertama menyerahkan barang/pekerjaan kepada pihak kedua dan pihak kedua menerima penyerahan barang/pekerjaan dari pihak pertama sebagai berikut:
+    </p>
+
+    <table class="info" style="margin-left: 16px; width: calc(100% - 16px);">
+      <tr>
+        <td style="width: 22px;">1.</td>
+        <td style="width: 150px;">Nama Barang</td>
+        <td class="sep">:</td>
+        <td>Cetak Paket Soal Asesmen Sumatif Awal Semester 2026</td>
+      </tr>
+      <tr>
+        <td>2.</td>
+        <td>Jenis dan Volume</td>
+        <td class="sep">:</td>
+        <td>1 Paket</td>
+      </tr>
+    </table>
+
+    <p style="margin: 14px 0 8px; text-align: justify;">
+      Dengan ditandatangani berita acara ini, maka Pihak Kedua telah menerima barang/pekerjaan tersebut di atas.
+    </p>
+    <p style="margin: 0 0 16px; text-align: justify;">
+      Demikian berita acara ini dibuat agar dapat dipergunakan sebagaimana mestinya.
+    </p>
+
+    <div class="sig-grid">
+      <div class="sig-col">
+        <div>&nbsp;</div>
+        <div>Pihak Kedua</div>
+        <div class="sig-space"></div>
+        <div>(.......................................)</div>
+      </div>
+      <div class="sig-col">
+        <div>Wonosobo, ... Desember 2026</div>
+        <div>Pihak Pertama</div>
+        <div class="sig-space"></div>
+        <div class="bold">Adi Yuwono</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`);
+      printWin.document.close();
+      printWin.focus();
+      setTimeout(() => {
+        printWin.print();
+      }, 350);
+    };
 
     window.handleExportReport = () => {
       if (state.reportType === 'payments') {
@@ -3409,6 +3786,11 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
               <button onclick="window.print()" class="px-3.5 py-2 rounded-xl bg-[#F28C28] text-white text-xs font-semibold flex items-center gap-1.5">
                 <i data-lucide="printer" class="w-4 h-4"></i> Cetak / PDF
               </button>
+              ${isSuper ? `
+                <button onclick="openPrintAdminDocsModal()" class="px-3.5 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white text-xs font-semibold flex items-center gap-1.5">
+                  <i data-lucide="file-text" class="w-4 h-4 text-[#F28C28]"></i> Cetak Surat &amp; BAST (A4)
+                </button>
+              ` : ''}
             </div>
           </div>
 
