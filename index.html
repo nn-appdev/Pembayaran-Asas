@@ -802,11 +802,9 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         // Sinkronkan status verifikasi dari Kolom Q Google Sheets ke transaksi lokal sekolah terkait
         if (isSheetVerified || isSheetRejected) {
           mergedPayments.forEach((p) => {
-            if (p.school_id === sch.id && p.status === 'pending') {
+            if (p.school_id === sch.id) {
               p.status = isSheetVerified ? 'verified' : 'rejected';
-              if (isSheetRejected && !p.rejection_reason) {
-                p.rejection_reason = sch.sheet_verify_col_q;
-              }
+              p.rejection_reason = isSheetRejected ? (p.rejection_reason || sch.sheet_verify_col_q) : undefined;
               p.verified_by_name = p.verified_by_name || 'Super Admin (Sheet)';
               p.verified_at = p.verified_at || now;
             }
@@ -821,8 +819,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             const sheetKey = `sheet-${sch.npsn}-${sch.sheet_paid_amount}`;
             const savedDecision = state.sheetVerifications[sheetKey];
             const firstLink = (sch.sheet_proof_link || '').split(/\s+/)[0] || '';
-            const resolvedStatus = savedDecision?.status
-              || (isSheetVerified ? 'verified' : isSheetRejected ? 'rejected' : 'pending');
+            const sheetStatus = isSheetVerified ? 'verified' : isSheetRejected ? 'rejected' : '';
+            const resolvedStatus = sheetStatus || savedDecision?.status || 'pending';
             mergedPayments.push({
               id: `pay-sheet-${idx + 1}`,
               sheet_key: sheetKey,
@@ -906,6 +904,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
           const colO = (cols[14] || '').trim();
           const colP = (cols[15] || '').trim();
           const colQ = (cols[16] || '').trim();
+          const colR = (cols[17] || '').trim();
           const colS = (cols[18] || '').trim();
           const colU = (cols[20] || '').trim();
 
@@ -931,7 +930,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
             tagihanColN: parseRupiahFromSheet(colN),
             paidColO: parseRupiahFromSheet(colO),
             noteColP: colP,
-            verifyColQ: colQ,
+            verifyColQ: colR || colQ,
             proofColS: colS,
             dateColU: colU
           });
@@ -1094,6 +1093,50 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         if (typeof data.isWebPublished === 'boolean') {
           const changed = state.isWebPublished !== data.isWebPublished;
           state.isWebPublished = data.isWebPublished;
+          if (data.verifications && typeof data.verifications === 'object') {
+          let statusChanged = false;
+          const now = new Date().toISOString();
+
+          state.schools.forEach((sch) => {
+            const liveStatus = String(data.verifications[sch.npsn] || '').trim();
+            if (!liveStatus) return;
+
+            if (sch.sheet_verify_col_q !== liveStatus) {
+              sch.sheet_verify_col_q = liveStatus;
+              statusChanged = true;
+            }
+
+            const sLower = liveStatus.toLowerCase();
+            const isVerified = sLower.includes('terverifikasi') || sLower.includes('lunas') || sLower.includes('verified');
+            const isRejected = sLower.includes('ditolak') || sLower.includes('rejected');
+            if (!isVerified && !isRejected) return;
+
+            const targetStatus = isVerified ? 'verified' : 'rejected';
+            state.payments.forEach((p) => {
+              if (p.school_id === sch.id && p.status !== targetStatus) {
+                p.status = targetStatus;
+                p.rejection_reason = isRejected ? liveStatus : undefined;
+                p.verified_by_name = 'Super Admin';
+                p.verified_at = now;
+                if (p.sheet_key) {
+                  state.sheetVerifications[p.sheet_key] = {
+                    status: targetStatus,
+                    rejection_reason: p.rejection_reason,
+                    verified_by_name: 'Super Admin',
+                    verified_at: now
+                  };
+                }
+                statusChanged = true;
+              }
+            });
+          });
+
+          if (statusChanged) {
+            state.invoices = state.invoices.map(recalculateInvoice);
+            saveLocalState();
+            render();
+          }
+        }
           if (data.maintenanceMessage) state.maintenanceMessage = data.maintenanceMessage;
           if (data.maintenanceEta) state.maintenanceEta = data.maintenanceEta;
           saveLocalState();
@@ -3823,18 +3866,16 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
       }
       if (saved?.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
       if (saved?.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
-      syncGoogleSheetData(true);
-    });
-    window.addEventListener('DOMContentLoaded', () => {
-      const saved = loadLocalState();
-      if (saved && typeof saved.isWebPublished === 'boolean') {
-        state.isWebPublished = saved.isWebPublished;
-      }
-      if (saved?.maintenanceMessage) state.maintenanceMessage = saved.maintenanceMessage;
-      if (saved?.maintenanceEta) state.maintenanceEta = saved.maintenanceEta;
 
-      syncWebStatusFromServer();
-      syncGoogleSheetData(true);
+      syncGoogleSheetData(true).then(() => syncWebStatusFromServer());
+
+      // Cek status Terbit / Tidak Terbit otomatis setiap 30 detik untuk semua akun
+      setInterval(() => {
+        if (state.currentUser?.role !== 'SUPER_ADMIN') {
+          syncWebStatusFromServer();
+        }
+      }, 30000);
+    });
 
       // Cek status Terbit / Tidak Terbit otomatis setiap 30 detik untuk semua akun
       setInterval(() => {
