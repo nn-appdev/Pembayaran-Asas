@@ -947,10 +947,6 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
         if (!silent) {
           showToast('Refresh & Sinkronisasi Berhasil', `${entries.length} data sekolah & status verifikasi terbaru berhasil dimuat.`, 'success');
         }
-        
-        if (!silent) {
-          showToast('Refresh & Sinkronisasi Berhasil', `${entries.length} data sekolah & status verifikasi terbaru berhasil dimuat.`, 'success');
-        }
       } catch {
         // Tetap sinkronkan data lokal terbaru meskipun offline
         const saved = loadLocalState();
@@ -1039,14 +1035,13 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
       state.currentUser = found;
       state.loginPassword = '';
-      state.currentUser = found;
-      state.loginPassword = '';
       state.activePage = 'dashboard';
       recordAudit('LOGIN', 'auth', found.id, `Login berhasil sebagai ${found.npsn_username}`);
       saveLocalState();
       showToast('Berhasil Masuk', `Selamat datang, ${found.full_name}`, 'success');
       render();
       syncWebStatusFromServer();
+    };
 
     window.handleLogout = () => {
       if (state.currentUser) {
