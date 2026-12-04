@@ -3353,26 +3353,116 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
       return `${terbilangAngka(num).replace(/\s+/g, ' ').trim()} Rupiah`;
     };
 
-    window.openPrintAdminDocsModal = () => {
-      if (state.reportSchoolFilter && state.reportSchoolFilter !== 'all') {
-        window.printSchoolAdminDocs(state.reportSchoolFilter);
+    const getSchoolPrintNominals = (schoolId) => {
+      const sch = state.schools.find((s) => s.id === schoolId);
+      if (!sch) return { sch: null, nominalTagihan: 0, nominalTransfer: 0 };
+
+      const inv = state.invoices.find((i) => i.school_id === sch.id);
+      const nominalTagihan = inv ? Number(inv.total_amount || 0) : Number(sch.sheet_billing_amount || 0);
+
+      const schoolPayments = state.payments.filter((p) => p.school_id === sch.id && p.status !== 'rejected');
+      const verifiedPaid = schoolPayments
+        .filter((p) => p.status === 'verified')
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+      const totalSubmittedPaid = schoolPayments
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+
+      const nominalTransfer =
+        verifiedPaid > 0
+          ? verifiedPaid
+          : totalSubmittedPaid > 0
+          ? totalSubmittedPaid
+          : Number(sch.sheet_paid_amount || 0);
+
+      return { sch, nominalTagihan, nominalTransfer };
+    };
+
+    window.updatePrintDocPreview = () => {
+      const sid = document.getElementById('print-doc-school')?.value || '';
+      const tagihanEl = document.getElementById('print-preview-tagihan');
+      const transferEl = document.getElementById('print-preview-transfer');
+      if (!tagihanEl || !transferEl) return;
+
+      if (!sid) {
+        tagihanEl.textContent = 'Rp 0';
+        transferEl.textContent = 'Rp 0';
         return;
       }
+      const { nominalTagihan, nominalTransfer } = getSchoolPrintNominals(sid);
+      tagihanEl.textContent = formatIDR(nominalTagihan);
+      transferEl.textContent = formatIDR(nominalTransfer);
+    };
+
+    window.handlePrintAdminDocsSubmit = (e) => {
+      e.preventDefault();
+      const sid = document.getElementById('print-doc-school')?.value || '';
+      const mode = document.querySelector('input[name="print-doc-mode"]:checked')?.value || 'tagihan';
+      if (!sid) {
+        showToast('Sekolah Wajib Dipilih', 'Pilih sekolah terlebih dahulu.', 'error');
+        return;
+      }
+      closeModal();
+      window.printSchoolAdminDocs(sid, mode);
+    };
+
+    window.openPrintAdminDocsModal = () => {
+      const preselectedId =
+        state.reportSchoolFilter && state.reportSchoolFilter !== 'all'
+          ? state.reportSchoolFilter
+          : '';
+      const initial = getSchoolPrintNominals(preselectedId);
+
       openModal(
         'Cetak Administrasi Sekolah (A4)',
-        'Pilih sekolah untuk mencetak Surat Pesanan & Berita Acara Serah Terima Barang.',
+        'Pilih sekolah dan sumber nominal untuk Surat Pesanan & BAST.',
         `
-          <form onsubmit="event.preventDefault(); const sid = document.getElementById('print-doc-school')?.value; if (sid) { closeModal(); printSchoolAdminDocs(sid); }" class="space-y-4 text-xs">
+          <form onsubmit="handlePrintAdminDocsSubmit(event)" class="space-y-4 text-xs">
             <div>
               <label class="block font-semibold text-[#172B4D] mb-1.5">Pilih Sekolah *</label>
-              <select id="print-doc-school" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+              <select id="print-doc-school" required onchange="updatePrintDocPreview()"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
                 <option value="">-- Pilih Sekolah --</option>
-                ${state.schools.map((s) => `<option value="${s.id}">${escapeHtml(s.name)} (NPSN ${escapeHtml(s.npsn)})</option>`).join('')}
+                ${state.schools.map((s) => `
+                  <option value="${s.id}" ${s.id === preselectedId ? 'selected' : ''}>
+                    ${escapeHtml(s.name)} (NPSN ${escapeHtml(s.npsn)})
+                  </option>
+                `).join('')}
               </select>
             </div>
+
+            <div class="space-y-2">
+              <label class="block font-semibold text-[#172B4D]">Pilihan Nominal Cetak *</label>
+
+              <label class="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200 hover:border-[#172B4D] cursor-pointer bg-[#F4F6F9]/50">
+                <div class="flex items-center gap-2.5">
+                  <input type="radio" name="print-doc-mode" value="tagihan" checked class="accent-[#172B4D] w-4 h-4" />
+                  <div>
+                    <p class="font-bold text-[#172B4D]">Cetak Sesuai Tagihan</p>
+                    <p class="text-[11px] text-slate-500">Menggunakan nominal tagihan resmi (Kolom N)</p>
+                  </div>
+                </div>
+                <span id="print-preview-tagihan" class="font-extrabold text-sm text-[#172B4D] shrink-0">
+                  ${formatIDR(initial.nominalTagihan)}
+                </span>
+              </label>
+
+              <label class="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200 hover:border-[#F28C28] cursor-pointer bg-[#F4F6F9]/50">
+                <div class="flex items-center gap-2.5">
+                  <input type="radio" name="print-doc-mode" value="transfer" class="accent-[#F28C28] w-4 h-4" />
+                  <div>
+                    <p class="font-bold text-[#172B4D]">Cetak Sesuai Pembayaran Transfer</p>
+                    <p class="text-[11px] text-slate-500">Menggunakan nominal uang transfer masuk (Kolom O)</p>
+                  </div>
+                </div>
+                <span id="print-preview-transfer" class="font-extrabold text-sm text-emerald-700 shrink-0">
+                  ${formatIDR(initial.nominalTransfer)}
+                </span>
+              </label>
+            </div>
+
             <div class="flex justify-end gap-2 pt-1">
               <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-semibold">Batal</button>
-              <button type="submit" class="px-4 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold">Cetak A4</button>
+              <button type="submit" class="px-5 py-2 rounded-xl bg-[#172B4D] hover:bg-[#223d6b] text-white font-semibold">Cetak A4</button>
             </div>
           </form>
         `,
@@ -3380,17 +3470,28 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
       );
     };
 
-    window.printSchoolAdminDocs = (schoolId) => {
-      const sch = state.schools.find((s) => s.id === schoolId);
+    window.printSchoolAdminDocs = (schoolId, mode = 'tagihan') => {
+      const { sch, nominalTagihan, nominalTransfer } = getSchoolPrintNominals(schoolId);
       if (!sch) {
         showToast('Sekolah Tidak Ditemukan', 'Pilih sekolah terlebih dahulu.', 'error');
         return;
       }
-      const inv = state.invoices.find((i) => i.school_id === sch.id);
-      const nominal = inv ? Number(inv.total_amount || 0) : Number(sch.sheet_billing_amount || 0);
+
+      const nominal = mode === 'transfer' ? nominalTransfer : nominalTagihan;
+      if (mode === 'transfer' && nominal <= 0) {
+        showToast('Belum Ada Pembayaran', `${sch.name} belum memiliki nominal pembayaran transfer (Rp 0).`, 'warning');
+      }
+
       const namaSekolah = escapeHtml(sch.name);
       const nominalText = escapeHtml(formatIDR(nominal));
       const terbilangText = escapeHtml(terbilangIDR(nominal));
+      const tanggalRealtime = escapeHtml(
+        new Intl.DateTimeFormat('id-ID', {
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric'
+        }).format(new Date())
+      );
 
       const printWin = window.open('', '_blank', 'width=900,height=1000');
       if (!printWin) {
@@ -3597,7 +3698,7 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
         <div>(.......................................)</div>
       </div>
       <div class="sig-col">
-        <div>Wonosobo, Desember 2026</div>
+        <div>Wonosobo, ${tanggalRealtime}</div>
         <div>Penyedia</div>
         <div class="sig-space"></div>
         <div class="bold">Adi Yuwono</div>
@@ -3694,7 +3795,7 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
         <div>(.......................................)</div>
       </div>
       <div class="sig-col">
-        <div>Wonosobo, ... Desember 2026</div>
+        <div>Wonosobo, ${tanggalRealtime}</div>
         <div>Pihak Pertama</div>
         <div class="sig-space"></div>
         <div class="bold">Adi Yuwono</div>
