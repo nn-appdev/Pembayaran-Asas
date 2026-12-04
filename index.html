@@ -3877,14 +3877,6 @@ const renderProofInlinePreviewHtml = (proofUrl, driveLink) => {
       }, 30000);
     });
 
-      // Cek status Terbit / Tidak Terbit otomatis setiap 30 detik untuk semua akun
-      setInterval(() => {
-        if (state.currentUser?.role !== 'SUPER_ADMIN') {
-          syncWebStatusFromServer();
-        }
-      }, 30000);
-    });
-
     // Sinkronisasi otomatis antar-tab browser (misal: Tab Sekolah mengirim bukti -> Tab Super Admin langsung muncul notifikasi)
     window.addEventListener('storage', (ev) => {
       if (ev.key === STORAGE_KEY) {
